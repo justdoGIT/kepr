@@ -20,7 +20,7 @@ fn text_request() -> Value {
 
 #[test]
 fn sec_007_google_generate_and_stream_scrub_all_text_fields() {
-    let filter = Filter::new(Some(Policy::default())).unwrap();
+    let filter = Filter::enforcing(Some(Policy::default())).unwrap();
     for version in ["v1", "v1beta"] {
         for (method, query) in [
             ("generateContent", ""),
@@ -67,7 +67,7 @@ fn sec_007_google_generate_and_stream_scrub_all_text_fields() {
 
 #[test]
 fn sec_007_google_function_data_is_scrubbed_without_rewriting_call_links() {
-    let filter = Filter::new(Some(Policy {
+    let filter = Filter::enforcing(Some(Policy {
         identifiers: vec!["Example Person".into()],
         ..Policy::default()
     }))
@@ -136,7 +136,7 @@ fn sec_007_google_function_data_is_scrubbed_without_rewriting_call_links() {
 
 #[test]
 fn sec_007_google_rejects_unknown_opaque_media_and_unreviewed_tools() {
-    let filter = Filter::new(Some(Policy::default())).unwrap();
+    let filter = Filter::enforcing(Some(Policy::default())).unwrap();
     let path = "/v1beta/models/gemini-test:generateContent";
     let mut cases = vec![
         json!({}),
@@ -209,7 +209,7 @@ fn sec_007_google_rejects_unknown_opaque_media_and_unreviewed_tools() {
 
 #[test]
 fn sec_007_google_only_allows_exact_sse_query_on_stream_endpoint() {
-    let filter = Filter::new(Some(Policy::default())).unwrap();
+    let filter = Filter::enforcing(Some(Policy::default())).unwrap();
     let body = serde_json::to_vec(&text_request()).unwrap();
     for path in [
         "/v1beta/models/gemini-test:streamGenerateContent",
@@ -261,7 +261,7 @@ fn sec_007_google_only_allows_exact_sse_query_on_stream_endpoint() {
 
 #[test]
 fn sec_007_google_rejects_unreviewed_paths_and_personal_model_names() {
-    let filter = Filter::new(Some(Policy::default())).unwrap();
+    let filter = Filter::enforcing(Some(Policy::default())).unwrap();
     for path in [
         "/v1beta/models",
         "/v1beta/models/",
@@ -282,7 +282,7 @@ fn sec_007_google_rejects_unreviewed_paths_and_personal_model_names() {
         );
         assert!(fields::schema(path).is_none());
     }
-    let filter = Filter::new(Some(Policy {
+    let filter = Filter::enforcing(Some(Policy {
         identifiers: vec!["private-model".into()],
         ..Policy::default()
     }))

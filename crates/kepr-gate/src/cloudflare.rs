@@ -388,7 +388,7 @@ mod tests {
             },
         );
         state.privacy =
-            crate::privacy::Filter::new(Some(kepr_core::privacy::Policy::default())).unwrap();
+            crate::privacy::Filter::enforcing(Some(kepr_core::privacy::Policy::default())).unwrap();
         state.client = crate::proxy::build_client(true);
         state.base_override = Some(base);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
