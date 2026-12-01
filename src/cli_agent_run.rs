@@ -194,20 +194,27 @@ pub fn cmd_run(
         harness: Some(adapter.harness.to_string()), // T7.10
         privacy,
     };
-    let (gate_port, placeholders, ca_pem, db_ports) = match client::send_request(&req) {
-        Ok(Response::GateStarted {
-            port,
-            placeholders,
-            extras,
-            ..
-        }) => {
-            if let Err(error) = launch::confirm_privacy(requested_privacy, extras.privacy) {
-                return Response::fail(error);
+    let (gate_port, placeholders, ca_pem, db_ports, capability) =
+        match client::send_request(&req) {
+            Ok(Response::GateStarted {
+                port,
+                placeholders,
+                extras,
+                ..
+            }) => {
+                if let Err(error) = launch::confirm_privacy(requested_privacy, extras.privacy) {
+                    return Response::fail(error);
+                }
+                session.announce(extras.session.as_deref());
+                crate::cli_policy::label_session(extras.session.as_deref(), harness); // T9.07
+                (
+                    port,
+                    placeholders,
+                    extras.ca_pem,
+                    extras.db_ports,
+                    extras.capability,
+                )
             }
-            session.announce(extras.session.as_deref());
-            crate::cli_policy::label_session(extras.session.as_deref(), harness); // T9.07
-            (port, placeholders, extras.ca_pem, extras.db_ports)
-        }
         Ok(Response::Err { error }) if private.is_some() && explicit_argv => {
             let _ = error;
             run_workspace_command(private.unwrap(), adapter, harness)
@@ -221,6 +228,7 @@ pub fn cmd_run(
     let shadowed = crate::cli_agent_egress::shadowed(&placeholders);
     let drop_var = |k: &str| {
         k == "KEPR_GATE_URL"
+            || k == "KEPR_GATE_CAPABILITY"
             || k == "KEPR_AGENT_HARNESS"
             || k.starts_with("KEPR_OMP_")
             || (harness == "omp" && all_routes.iter().any(|r| r.cred == k))
@@ -237,6 +245,9 @@ pub fn cmd_run(
         ));
     }
     let mut env = build_env(adapter, gate_port, &placeholders, inherited.into_iter());
+    if let Some(cap) = capability {
+        env.push(("KEPR_GATE_CAPABILITY".into(), cap.as_str().to_string()));
+    }
     if harness == "omp" && private.is_none() {
         let Some(home) = std::env::var_os("HOME") else {
             return Response::fail("HOME is required to locate OMP configuration");

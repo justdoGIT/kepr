@@ -34,6 +34,8 @@ pub struct State {
     pub recorder: Arc<crate::recording::Recorder>,
     /// T11.22: request journal entries on their way to the daemon.
     pub journal: Arc<crate::journal::Queue>,
+    /// Per-session capability required on proxy requests.
+    pub capability: Option<kepr_core::generate::ZeroString>,
     pub(crate) client: UpstreamClient,
     pub(crate) base_override: Option<String>,
 }
@@ -83,6 +85,7 @@ impl State {
             kube_clients: Default::default(),
             recorder: Arc::new(crate::recording::Recorder::new(false)),
             journal: Arc::default(),
+            capability: None,
         }
     }
 
@@ -102,6 +105,11 @@ impl State {
     ) -> Result<Self, String> {
         self.privacy = crate::privacy::Filter::new(policy)?;
         Ok(self)
+    }
+
+    pub fn with_capability(mut self, capability: Option<kepr_core::generate::ZeroString>) -> Self {
+        self.capability = capability;
+        self
     }
 
     /// The gate re-checks what the daemon already validated.

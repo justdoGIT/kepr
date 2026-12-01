@@ -136,6 +136,7 @@ fn session(mut conn: UnixStream) -> Result<(), String> {
                 placeholders: std::collections::HashMap::new(),
                 ca_pem: None,
                 db_ports: std::collections::HashMap::new(),
+                capability: None,
                 error: Some(failure_reason(&error).into()),
             };
             let bytes = serde_json::to_vec(&report).map_err(|_| "cannot encode startup failure")?;

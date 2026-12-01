@@ -15,6 +15,7 @@ pub fn run() -> Result<(), String> {
     validate_config(&cfg)?;
     confine()?;
     let key = decode_key(cfg.session_key_hex.as_str())?;
+    let capability = cfg.capability.clone();
     cfg.session_key_hex = kepr_core::generate::ZeroString::from_string(String::new());
     if !fd3_is_open() {
         return Err("daemon channel (fd 3) missing".into());
@@ -70,6 +71,7 @@ pub fn run() -> Result<(), String> {
         .with_tunnels(&cfg.routes)
         .with_kube(&cfg.routes)
         .with_recorder(recorder.clone())
+        .with_capability(capability.clone())
         .validated()?,
     );
     // Keep only SplitKey shares in secret memory; wipe the plain key.
@@ -98,6 +100,7 @@ pub fn run() -> Result<(), String> {
             placeholders: HashMap::new(),
             ca_pem: None,
             db_ports: HashMap::new(),
+            capability: capability.clone(),
             error: None,
         };
         let mut out = std::io::stdout();
@@ -140,6 +143,7 @@ pub fn run() -> Result<(), String> {
             placeholders,
             ca_pem,
             db_ports,
+            capability,
             error: None,
         };
         let mut out = std::io::stdout();
