@@ -44,6 +44,7 @@ fn diagnostic_config(provider: &str) -> SessionConfig {
         // Public diagnostic material, never a real session or credential.
         session_id: "0".repeat(16),
         session_key_hex: ZeroString::from_string("0".repeat(64)),
+        capability: None,
         routes: vec![GateRoute {
             provider: provider.into(),
             cred: "KEPR_DOCTOR_DIAGNOSTIC".into(),

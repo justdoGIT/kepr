@@ -8,6 +8,7 @@ fn cfg(routes: Vec<GateRoute>) -> SessionConfig {
         privacy: None,
         session_id: "0123456789abcdef".into(),
         session_key_hex: ZeroString::from_string("00".repeat(32)),
+        capability: None,
         routes,
         port: None,
         limits: Default::default(),
