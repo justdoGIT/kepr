@@ -116,7 +116,7 @@ ml-kem = { version = "0.3", features = ["getrandom", "zeroize"] }
 ring = "0.17"
 # T6.04 / T11.15: `--qr` prints share links and envelopes as terminal QR
 # codes (unicode renderer only; no image/svg features).
-qrcode = { version = "0.14", default-features = false }
+qrcode = { version = "0.15", default-features = false }
 # T7.16 FIPS mode: the daemon's AES-256-GCM / SHA-256 / HMAC through AWS-LC.
 # Optional, off by default. `--features fips` links AWS-LC's ordinary build;
 # add `aws-lc-rs/fips` for the FIPS 140-3 validated module (needs Go + CMake).
@@ -213,7 +213,10 @@ assets = [
     # of it is switched on by installing: `pam-auth-update` leaves the kepr
     # profile off until asked, and the user units start only when enabled
     # or when `kepr secret-service takeover` points the bus at them.
-    ["target/pam/release/libpam_kepr.so", "/usr/lib/x86_64-linux-gnu/security/pam_kepr.so", "0644"],
+    # PAM modules must be installed executable (0755): libpam dlopens them and
+    # refuses non-executable modules, which surfaces as "PAM adding faulty
+    # module" / "unable to dlopen" login errors on every node.
+    ["target/pam/release/libpam_kepr.so", "/usr/lib/x86_64-linux-gnu/security/pam_kepr.so", "0755"],
     ["packaging/pam-configs/kepr",       "/usr/share/pam-configs/kepr",                   "0644"],
     ["systemd/user/kepr-daemon.service",         "/usr/lib/systemd/user/kepr-daemon.service",         "0644"],
     ["systemd/user/kepr-ssh-agent.service",      "/usr/lib/systemd/user/kepr-ssh-agent.service",      "0644"],
@@ -253,7 +256,7 @@ assets = [
     # Unlock at login and the desktop Secret Service (T13.27, T13.28): files
     # only; nothing is enabled by installing (see the deb list above). Add
     # pam_kepr.so to a PAM stack by hand or with authselect.
-    { source = "target/pam/release/libpam_kepr.so", dest = "/usr/lib64/security/pam_kepr.so", mode = "0644" },
+    { source = "target/pam/release/libpam_kepr.so", dest = "/usr/lib64/security/pam_kepr.so", mode = "0755" },
     { source = "systemd/user/kepr-daemon.service",         dest = "/usr/lib/systemd/user/kepr-daemon.service",         mode = "0644" },
     { source = "systemd/user/kepr-ssh-agent.service",      dest = "/usr/lib/systemd/user/kepr-ssh-agent.service",      mode = "0644" },
     { source = "systemd/user/kepr-secret-service.service", dest = "/usr/lib/systemd/user/kepr-secret-service.service", mode = "0644" },
