@@ -289,10 +289,21 @@ fn main() {
     sweep_legacy_credstore();
     daemon_expiry::spawn_sweeper(versions_for_sweeper);
 
-    let chain = audit_chain::AuditChain::open(audit_chain_path()).unwrap_or_else(|e| {
-        eprintln!("[kepr-daemon] cannot open audit chain: {e}");
-        std::process::exit(1);
-    });
+    let recovery_mode = crate::audit_chain_recovery::RecoveryMode::from_env();
+    let chain = match crate::audit_chain_recovery::open_with_recovery(
+        audit_chain_path(),
+        recovery_mode,
+    ) {
+        Ok((chain, Some(report))) => {
+            eprintln!("[kepr-daemon] audit chain recovery: truncated {} entries, new head {}", report.truncated_entries, report.new_head_hash);
+            chain
+        }
+        Ok((chain, None)) => chain,
+        Err(e) => {
+            eprintln!("[kepr-daemon] cannot open audit chain: {e}");
+            std::process::exit(1);
+        }
+    };
     audit::install_chain(std::sync::Arc::new(chain)).unwrap_or_else(|e| {
         eprintln!("[kepr-daemon] cannot install audit chain: {e}");
         std::process::exit(1);

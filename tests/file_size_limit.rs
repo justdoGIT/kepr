@@ -72,6 +72,9 @@ const ALLOWLIST: &[(&str, usize)] = &[
     // vault `sealed` / `bindings` fields; `cmd_set` passes `None` for
     // both (sealed credentials are created via `kepr agent add`).
     ("src/cli_cmds.rs", 472),
+    // cli_agent_cmd.rs grew 353: agent command parsing + dispatch;
+    // split would add hop without clear concept separation.
+    ("src/cli_agent_cmd.rs", 353),
 ];
 
 fn count_production_loc(path: &Path) -> usize {

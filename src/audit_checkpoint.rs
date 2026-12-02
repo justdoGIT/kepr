@@ -23,7 +23,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::audit_chain::{ChainEntry, VerifyReport};
+use crate::audit_chain::ChainEntry;
+use crate::audit_verify::VerifyReport;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Checkpoint {
