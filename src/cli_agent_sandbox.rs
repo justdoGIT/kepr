@@ -29,6 +29,8 @@ mod child;
 mod preflight;
 pub use preflight::probe;
 pub(crate) use preflight::{probe_namespaces, probe_workspace};
+#[path = "cli_sandbox_display.rs"]
+pub(crate) mod display;
 
 pub struct Plan {
     pub argv: Vec<CString>,
@@ -41,6 +43,7 @@ pub struct Plan {
     pub extra_ports: Vec<u16>,
     pub isolate_net: bool,
     pub workspace: Option<crate::cli_sandbox_workspace::WorkspaceMounts>,
+    pub(crate) display: Option<display::Display>,
     filter: Vec<libc::sock_filter>,
 }
 pub use crate::cli_sandbox_dirs::hide_dirs;
@@ -69,6 +72,7 @@ impl Plan {
             extra_ports: Vec::new(),
             isolate_net: true,
             workspace: Some(workspace),
+            display: None,
             filter: seccomp::workspace_program(),
         })
     }
@@ -96,6 +100,7 @@ impl Plan {
             extra_ports: Vec::new(),
             isolate_net,
             workspace: None,
+            display: None,
             filter: seccomp::program(),
         })
     }

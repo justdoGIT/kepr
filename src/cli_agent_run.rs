@@ -4,7 +4,7 @@
 // exec keeps the pid, so the gate's --owner-pid watch ends the gate
 // when the harness exits.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::os::unix::process::CommandExt;
 use std::process::Command;
 
@@ -16,13 +16,13 @@ use crate::client;
 
 #[path = "cli_agent_launch.rs"]
 mod launch;
-pub(crate) use launch::reserved_environment_name;
-pub use launch::{build_env, SandboxMode};
-use launch::{decide_sandbox, harness_sandbox};
+pub(crate) use launch::{build_env, decide_sandbox, harness_sandbox, SandboxMode};
+pub use launch::reserved_environment_name;
 #[path = "cli_agent_run_env.rs"]
 mod env;
 pub use env::keep_safe_env;
-
+#[path = "cli_agent_run_workspace.rs"]
+mod workspace;
 /// The caller's sealed credentials.
 pub fn sealed_creds() -> Result<Vec<kepr_core::protocol::CredInfo>, String> {
     match client::send_request(&Request::List)? {
@@ -62,37 +62,6 @@ pub fn routes_for(
     Ok(routes)
 }
 
-/// A protected workspace may run an explicitly supplied command even when no
-/// usable model route exists. It receives no gate, credentials, or proxy; the
-/// workspace sandbox remains the only execution surface.
-fn run_workspace_command(
-    private: crate::cli_workspace::launch::PreparedLaunch,
-    adapter: &Adapter,
-    harness: &str,
-) -> ! {
-    crate::cli_ui::warn(
-        "protected workspace command: no provider gate was started; cloud credentials are unavailable",
-    );
-    let (inherited, withheld) = keep_safe_env(std::env::vars());
-    if !withheld.is_empty() {
-        crate::cli_ui::warn(&format!(
-            "not passed to the workspace command (they hold real keys): {}",
-            withheld.join(", ")
-        ));
-    }
-    let mut env = build_env(adapter, 0, &HashMap::new(), inherited.into_iter());
-    env.push(("KEPR_AGENT_HARNESS".into(), harness.into()));
-    if let Err(error) = private.stage(harness, 0, None, &mut env) {
-        eprintln!("kepr: {error}");
-        std::process::exit(125);
-    }
-    if let Err(error) = launch::validate_final_env(&env, 0) {
-        eprintln!("kepr: {error}");
-        std::process::exit(125);
-    }
-    let argv = private.argv.clone();
-    private.run(&argv, env, 0)
-}
 
 pub fn cmd_run(
     harness: &str,
@@ -103,9 +72,28 @@ pub fn cmd_run(
     limits: GateLimits,
     session: &crate::cli_gatex::SessionOpts,
 ) -> Response {
-    let adapter = match cli_agent_adapters::lookup(harness) {
-        Ok(a) => a,
-        Err(e) => return Response::fail(e),
+    let display = match crate::cli_agent_sandbox::display::prepare_launch(session.display.as_deref(), mode, isolate_net) {
+        Ok(display) => display,
+        Err(error) => return Response::fail(error),
+    };
+    let builtin = cli_agent_adapters::lookup(harness);
+    let profile = if builtin.is_err() {
+        match cli_agent_adapters::HarnessConfig::load(harness) {
+            Ok(profile) => profile,
+            Err(error) => return Response::fail(error),
+        }
+    } else {
+        None
+    };
+    let tables = profile.as_ref().map(|profile| profile.tables());
+    let configured = profile
+        .as_ref()
+        .zip(tables.as_ref())
+        .map(|(profile, tables)| profile.adapter(harness, tables));
+    let adapter = match (configured.as_ref(), builtin) {
+        (Some(adapter), _) => adapter,
+        (None, Ok(adapter)) => adapter,
+        (None, Err(error)) => return Response::fail(error),
     };
     let privacy = match crate::cli_privacy::config::for_launch(mode) {
         Ok(policy) => policy,
@@ -142,7 +130,7 @@ pub fn cmd_run(
     let credentials = match sealed_creds() {
         Ok(credentials) => credentials,
         Err(_error) if private.is_some() && explicit_argv => {
-            run_workspace_command(private.unwrap(), adapter, harness)
+            workspace::run(private.unwrap(), adapter, harness)
         }
         Err(error) => return Response::fail(error),
     };
@@ -195,7 +183,7 @@ pub fn cmd_run(
     let routes = match routes {
         Ok(r) => r,
         Err(_error) if private.is_some() && explicit_argv => {
-            run_workspace_command(private.unwrap(), adapter, harness)
+            workspace::run(private.unwrap(), adapter, harness)
         }
         Err(error) => return Response::fail(error),
     };
@@ -226,7 +214,7 @@ pub fn cmd_run(
         }
         Ok(Response::Err { error }) if private.is_some() && explicit_argv => {
             let _ = error;
-            run_workspace_command(private.unwrap(), adapter, harness)
+            workspace::run(private.unwrap(), adapter, harness)
         }
         Ok(Response::Err { error }) => return Response::fail(error),
         Ok(_) => return Response::fail("unexpected daemon response"),
@@ -303,6 +291,9 @@ pub fn cmd_run(
             return Response::fail(e);
         }
     }
+    if let Some(display) = display.as_ref() {
+        display.environment(&mut env);
+    }
     if let Err(error) = launch::validate_final_env(&env, gate_port) {
         return Response::fail(error);
     }
@@ -324,6 +315,7 @@ pub fn cmd_run(
     if sandbox {
         match crate::cli_agent_sandbox::Plan::new(argv, env, gate_port, isolate_net) {
             Ok(mut plan) => {
+                plan.display = display;
                 // Database and tunnel ports are relayed into an isolated netns too.
                 plan.extra_ports = db_ports.values().copied().collect();
                 crate::cli_agent_sandbox::run(plan)

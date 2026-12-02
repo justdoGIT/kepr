@@ -136,24 +136,34 @@ fn parse(raw: &[String]) -> Result<(String, Option<PathBuf>, bool), String> {
 
 fn run(raw: &[String]) -> Result<(), String> {
     let (harness, dir, remove) = parse(raw)?;
-    let adapter = cli_agent_adapters::lookup(&harness)?;
+    let builtin = cli_agent_adapters::lookup(&harness);
+    let profile = if builtin.is_err() {
+        cli_agent_adapters::HarnessConfig::load(&harness)?
+    } else {
+        None
+    };
+    let program = match (profile.as_ref(), builtin) {
+        (Some(profile), _) => profile.program(),
+        (None, Ok(adapter)) => adapter.program,
+        (None, Err(error)) => return Err(error),
+    };
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let dir = match (dir, home) {
         (Some(d), _) => d,
         (None, Some(h)) => default_dir(&h, std::env::var("XDG_DATA_HOME").ok()),
         (None, None) => return Err("HOME is not set; pass --dir".into()),
     };
-    let shim = dir.join(adapter.program);
+    let shim = dir.join(program);
     if remove {
         remove_shim(&shim)?;
         cli_ui::ok(&format!("removed {}", shim.display()));
         return Ok(());
     }
     let path_var = std::env::var_os("PATH").unwrap_or_default();
-    let real = find_real(adapter.program, &path_var, &dir).ok_or_else(|| {
+    let real = find_real(program, &path_var, &dir).ok_or_else(|| {
         format!(
             "{} not found on PATH (outside {})",
-            adapter.program,
+            program,
             dir.display()
         )
     })?;

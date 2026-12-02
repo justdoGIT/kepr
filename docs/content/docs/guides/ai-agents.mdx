@@ -140,6 +140,41 @@ Both adapters execute a program named `grok`, so ensure your `PATH` selects
 the intended implementation. Community grok-cli needs no install step and
 receives `GROK_API_KEY`, `XAI_API_KEY`, and `GROK_BASE_URL` for its session.
 
+### Configure another harness
+
+For a client that accepts its API key and base URL through environment
+variables, a data-only profile is enough; no harness-specific plugin is
+required. Create `${XDG_CONFIG_HOME:-~/.config}/kepr/harnesses/example.toml`:
+
+```toml
+program = "example-agent"
+
+[[routes]]
+provider = "openai"
+credential = "OPENAI_API_KEY"
+key_env = "EXAMPLE_API_KEY"
+base_url_env = "EXAMPLE_BASE_URL"
+path = "/v1"
+```
+
+Run `kepr agent add OPENAI_API_KEY --for openai` yourself, then
+`kepr agent run example`. The profile holds names only, never a key or a
+real provider URL. Kepr supplies a session placeholder and a local gate URL.
+Add more `[[routes]]` tables for additional providers. For a custom
+destination, use `host = "api.example.com"` instead of `provider`; the
+credential must still be sealed to that exact HTTPS host. Protected launches
+only allow destinations covered by the privacy policy.
+
+The profile name uses lowercase letters, digits, `_`, or `-`. `program` is a
+single executable name on `PATH`; arguments can follow `--`. Built-in harnesses
+retain their own protections and cannot be replaced by profiles. Environment
+names reserved for the sandbox, proxy, or runtime controls are rejected.
+Protected launches use a fresh home and do not copy the harness's host config.
+This profile does not install conversation or tool hooks; harnesses that need
+those checks still require an integration supported by that harness.
+
+### Built-in harness configuration
+
 `kepr agent install omp|grok|opencode` updates the harness integration,
 backing up changed existing config files before writing. Default gate ports
 are **dynamic per session**; do not hard-code port 7878. OMP's plugin uses
@@ -317,6 +352,50 @@ that mode accepts `--no-sandbox` (Codex still refuses it). Do not choose it as
 a workaround for a lock, authentication, binding, or isolation failure.
 Native macOS/Windows protected launch enforcement is not qualified by these
 Linux instructions.
+
+### Native clipboard reads (Linux)
+
+The default launch does not forward display variables or compositor sockets.
+For a TUI that reads the host clipboard itself, explicitly choose one backend:
+
+```bash
+kepr agent run opencode --compatibility --display wayland -- opencode
+kepr agent run opencode --compatibility --display x11 -- opencode
+```
+
+This is harness-independent: the same option works with other TUIs and their
+native clipboard helpers (for example, `wl-paste` or `xclip`, installed on the
+host). Terminal-mediated paste needs no display option, but is not a native
+clipboard read.
+
+**Security downgrade:** this exposes the selected display protocol, not a
+clipboard-only API. The agent can read and overwrite clipboard contents and,
+depending on the compositor/extensions, capture screens or control input and
+other applications. Clipboard contents can include secrets. Do not enable it
+for untrusted agents or treat it as protected/private-cloud isolation.
+Protected workspace launches and `--no-sandbox` reject `--display`.
+
+The option requires a working sandbox and enables `--isolate-net`; unlike
+ordinary compatibility mode it never falls back to unsandboxed execution.
+Only the selected socket is imported. A fresh, private `XDG_RUNTIME_DIR` is
+provided; the host runtime directory, session bus, keyrings, and Kepr sockets
+are not imported, and existing credential masks remain in force. Direct
+network access is unavailable; traffic must use the session gate.
+
+Wayland requires an owner-only, non-symlink `XDG_RUNTIME_DIR` and a live,
+user-owned `wayland-N` socket directly inside it. An absolute
+`WAYLAND_DISPLAY` is accepted only when it names that socket. The child gets
+a remapped runtime/socket path, not the host path.
+
+X11 accepts local `DISPLAY=:N[.SCREEN]` or `unix:N[.SCREEN]` with an accessible
+filesystem socket `/tmp/.X11-unix/XN`. TCP/SSH-forwarded displays and
+abstract-only sockets are refused; network isolation blocks fallback to
+host abstract sockets. `XAUTHORITY` (otherwise `$HOME/.Xauthority`) must be
+an owner-only, non-symlink regular file containing an unambiguous local
+`MIT-MAGIC-COOKIE-1` entry for the chosen display. Only that entry is staged
+inside the namespace, not the whole authorization file. Missing endpoints,
+unsupported authorization, symlinks, traversal, or changed socket identities
+stop launch with an error; Kepr never changes compositor or X11 configuration.
 
 ## What the agent can change: the workspace snapshot
 

@@ -54,6 +54,8 @@ pub struct SessionOpts {
     pub workspace_session: Option<String>,
     /// Source directory to snapshot before a protected launch.
     pub workspace_source: Option<String>,
+    /// Explicit compatibility-only host display backend.
+    pub display: Option<String>,
     /// `--tunnel NAME=HOST:PORT` (T7.03), as given.
     pub tunnels: Vec<String>,
     /// `--grant NAME=ROLE:ADMIN` (T7.18), as given.

@@ -65,7 +65,7 @@ fn unsafe_runtime_control(key: &str) -> bool {
         )
 }
 
-pub(crate) fn reserved_environment_name(key: &str) -> bool {
+pub fn reserved_environment_name(key: &str) -> bool {
     let upper = key.to_ascii_uppercase();
     unsafe_runtime_control(key)
         || RUNTIME_VARS.contains(&upper.as_str())
@@ -93,6 +93,10 @@ pub(crate) fn reserved_environment_name(key: &str) -> bool {
                 | "AWS_PROFILE"
                 | "AWS_DEFAULT_PROFILE"
                 | "AWS_WEB_IDENTITY_TOKEN_FILE"
+                | "DISPLAY"
+                | "WAYLAND_DISPLAY"
+                | "WAYLAND_SOCKET"
+                | "XAUTHORITY"
                 | "AWS_ROLE_ARN"
                 | "SSH_AUTH_SOCK"
                 | "GIT_TERMINAL_PROMPT"
@@ -161,6 +165,7 @@ pub fn build_env(
                 .find(|(_, name)| *name == credential)
                 .and_then(|(provider, _)| placeholders.get(*provider))
                 .cloned(),
+            Value::RoutePlaceholder(provider) => placeholders.get(provider).cloned(),
             Value::BaseUrl(provider, suffix) => placeholders
                 .contains_key(provider)
                 .then(|| format!("http://127.0.0.1:{port}/{provider}{suffix}")),
@@ -182,7 +187,7 @@ pub enum SandboxMode {
     Required,
 }
 
-pub(super) fn after_probe(
+pub fn after_probe(
     mode: SandboxMode,
     isolate_net: bool,
     result: Result<(), String>,
@@ -202,7 +207,7 @@ pub(super) fn after_probe(
     }
 }
 
-pub(super) fn decide_sandbox(mode: SandboxMode, isolate_net: bool) -> Result<bool, String> {
+pub fn decide_sandbox(mode: SandboxMode, isolate_net: bool) -> Result<bool, String> {
     validate_controls(
         mode,
         std::env::var("KEPR_LANDLOCK").ok().as_deref(),
@@ -222,7 +227,7 @@ pub(super) fn decide_sandbox(mode: SandboxMode, isolate_net: bool) -> Result<boo
     )
 }
 
-pub(super) fn validate_controls(
+pub fn validate_controls(
     mode: SandboxMode,
     landlock: Option<&str>,
     dbus: Option<&str>,
@@ -233,7 +238,7 @@ pub(super) fn validate_controls(
     Ok(())
 }
 
-pub(super) fn confirm_privacy(
+pub fn confirm_privacy(
     requested: Option<kepr_core::privacy::Preset>,
     active: Option<kepr_core::privacy::Preset>,
 ) -> Result<(), String> {
@@ -243,7 +248,7 @@ pub(super) fn confirm_privacy(
     Ok(())
 }
 
-pub(super) fn harness_sandbox(harness: &str, mode: SandboxMode) -> Result<SandboxMode, String> {
+pub fn harness_sandbox(harness: &str, mode: SandboxMode) -> Result<SandboxMode, String> {
     match (harness, mode) {
         ("codex", SandboxMode::Off) => {
             Err("Codex protection requires the sandbox; omit --no-sandbox".into())

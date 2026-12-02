@@ -6,35 +6,41 @@
 // Variable names were taken from each harness's documentation as of
 // 2026-10; re-verify when a harness changes its configuration.
 
-pub enum Value {
+pub enum Value<'a> {
     /// `http://127.0.0.1:PORT/<provider><suffix>`
-    BaseUrl(&'static str, &'static str),
+    BaseUrl(&'a str, &'a str),
     /// The session placeholder for this credential NAME.
-    Placeholder(&'static str),
+    Placeholder(&'a str),
+    /// The placeholder of this exact route, even when credentials are shared.
+    RoutePlaceholder(&'a str),
 }
 
-pub struct EnvVar {
-    pub name: &'static str,
-    pub value: Value,
+pub struct EnvVar<'a> {
+    pub name: &'a str,
+    pub value: Value<'a>,
 }
 
-pub struct Adapter {
-    pub harness: &'static str,
+pub struct Adapter<'a> {
+    pub harness: &'a str,
     /// Default program to run when no argv follows `--`.
-    pub program: &'static str,
+    pub program: &'a str,
     /// (provider, credential NAME)
-    pub creds: &'static [(&'static str, &'static str)],
-    pub env: &'static [EnvVar],
+    pub creds: &'a [(&'a str, &'a str)],
+    pub env: &'a [EnvVar<'a>],
     /// Optional fixed port required by a manually configured harness.
     /// Install-backed harnesses default to a per-session ephemeral port.
     pub port: Option<u16>,
 }
 
-const fn var(name: &'static str, value: Value) -> EnvVar {
+const fn var(name: &'static str, value: Value<'static>) -> EnvVar<'static> {
     EnvVar { name, value }
 }
 
-pub const ADAPTERS: &[Adapter] = &[
+#[path = "cli_agent_adapter_config.rs"]
+mod config;
+pub(crate) use config::HarnessConfig;
+
+pub const ADAPTERS: &[Adapter<'static>] = &[
     // Claude Code: ANTHROPIC_BASE_URL + ANTHROPIC_API_KEY (sent as x-api-key).
     Adapter {
         harness: "claude",
@@ -149,7 +155,7 @@ pub const ADAPTERS: &[Adapter] = &[
     },
 ];
 
-pub fn lookup(harness: &str) -> Result<&'static Adapter, String> {
+pub fn lookup(harness: &str) -> Result<&'static Adapter<'static>, String> {
     ADAPTERS
         .iter()
         .find(|a| a.harness == harness)
@@ -232,6 +238,9 @@ mod tests {
                         assert!(a.creds.iter().any(|(_, n)| *n == c), "{}", a.harness)
                     }
                     Value::BaseUrl(p, _) => {
+                        assert!(a.creds.iter().any(|(q, _)| *q == p), "{}", a.harness)
+                    }
+                    Value::RoutePlaceholder(p) => {
                         assert!(a.creds.iter().any(|(q, _)| *q == p), "{}", a.harness)
                     }
                 }
