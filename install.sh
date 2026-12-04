@@ -142,6 +142,32 @@ if [ -d /etc/apparmor.d ] && command -v apparmor_parser >/dev/null 2>&1; then
     fi
 fi
 
+echo -e "\n${CYN}━━━ Removing legacy kepr plugins ━━━${RST}"
+INSTALL_HOME="$(getent passwd "$INSTALL_USER" | cut -d: -f6)"
+if [ -z "$INSTALL_HOME" ]; then
+    INSTALL_HOME="/home/$INSTALL_USER"
+fi
+# Kepr no longer ships or installs harness plugins. Remove any kepr-owned
+# plugin copies left by older installs; never touch user plugin data.
+OMP_EXT="$INSTALL_HOME/.config/omp/agent/extensions/kepr"
+GROK_PLUGIN="$INSTALL_HOME/.local/share/kepr/plugins/grok/kepr"
+if [ -d "$OMP_EXT" ]; then
+    rm -rf -- "$OMP_EXT"
+    ok "removed legacy OMP kepr extension → $OMP_EXT"
+else
+    info "no legacy OMP kepr extension found"
+fi
+if command -v grok >/dev/null 2>&1; then
+    run_install_user grok plugin uninstall kepr >/dev/null 2>&1 ||         run_install_user grok plugin remove kepr >/dev/null 2>&1 || true
+fi
+if [ -d "$GROK_PLUGIN" ]; then
+    rm -rf -- "$GROK_PLUGIN"
+    rmdir --ignore-fail-on-non-empty "$INSTALL_HOME/.local/share/kepr/plugins/grok"         "$INSTALL_HOME/.local/share/kepr/plugins" 2>/dev/null || true
+    ok "removed legacy Grok kepr plugin → $GROK_PLUGIN"
+else
+    info "no legacy Grok kepr plugin found"
+fi
+
 echo -e "\n${CYN}━━━ Installing shell completion ━━━${RST}"
 # Prefer the directory bash-completion itself advertises via pkg-config;
 # fall back to the Debian/Ubuntu default. Skip with a warning if the
