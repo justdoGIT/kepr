@@ -205,6 +205,20 @@ allowlisted for the private-cloud adapter; unsupported endpoints, provider
 extensions, media, and opaque state remain refused. Model availability and
 live provider behavior are not tested by these bindings.
 
+Google Generative Language requests are inspected on the reviewed
+`generateContent` and `streamGenerateContent` model paths. Only streaming
+requests may include the exact `alt=sse` query. Text, instructions, tool
+declarations, and function arguments/results are scrubbed; media, cached
+state, unreviewed tools, and opaque `thoughtSignature` replay are refused.
+OMP conversations that replay signed thinking history therefore fail closed
+rather than bypass privacy inspection. See Google's
+[request schema](https://ai.google.dev/api/generate-content#Part).
+
+`kepr agent doctor` also starts a disposable gate for each installed OMP or
+Grok integration, checks readiness within five seconds, and terminates it.
+The probe uses synthetic configuration, never retrieves vault credentials,
+and does not contact a provider; it does not certify live provider access.
+
 ### Provider credential lifecycle qualification
 
 OMP routes do not retrieve API keys from providers. Operators add the sealed
@@ -325,7 +339,7 @@ isolation and a private workspace. If required isolation is unavailable,
 launch fails closed; it does **not** silently run on the host.
 
 - The credential store, daemon state/socket, desktop keyring sockets, and
-  cached Codex authentication are hidden from the harness.
+  supported harness authentication caches are hidden from the harness.
 - The harness runs with a generated private home, no capabilities,
   `no_new_privs`, and a seccomp filter restricting process inspection and
   privileged operations.
@@ -353,49 +367,34 @@ a workaround for a lock, authentication, binding, or isolation failure.
 Native macOS/Windows protected launch enforcement is not qualified by these
 Linux instructions.
 
-### Native clipboard reads (Linux)
+### Authentication caches are not the vault
 
-The default launch does not forward display variables or compositor sockets.
-For a TUI that reads the host clipboard itself, explicitly choose one backend:
+API-key gating and an existing account login are different authentication
+paths. A harness that reads a bearer or refresh token from its own JSON file
+or SQLite database can use that token independently of the API-key gate.
+Do not claim that a private file or an encrypted Kepr vault also encrypts a
+third-party harness's database.
 
-```bash
-kepr agent run opencode --compatibility --display wayland -- opencode
-kepr agent run opencode --compatibility --display x11 -- opencode
-```
+Keep authentication roots owner-only (`0700`), files and SQLite sidecars
+owner-only (`0600`), and use a private creation umask. This protects against
+other Unix users, not arbitrary processes running as the same owner or root.
+Protected workspace launches use a generated private home rather than the
+operator's authentication caches. Existing logins outside that workspace are
+preserved, not silently imported or removed.
 
-This is harness-independent: the same option works with other TUIs and their
-native clipboard helpers (for example, `wl-paste` or `xclip`, installed on the
-host). Terminal-mediated paste needs no display option, but is not a native
-clipboard read.
+If a provider's account-login/refresh lifecycle has no qualified external
+broker, use a separately granted Kepr API-key route for the isolated session.
+Do not copy an OAuth database into the workspace to repair authentication.
+Keep the unsupported account-login path outside that isolation claim.
 
-**Security downgrade:** this exposes the selected display protocol, not a
-clipboard-only API. The agent can read and overwrite clipboard contents and,
-depending on the compositor/extensions, capture screens or control input and
-other applications. Clipboard contents can include secrets. Do not enable it
-for untrusted agents or treat it as protected/private-cloud isolation.
-Protected workspace launches and `--no-sandbox` reject `--display`.
-
-The option requires a working sandbox and enables `--isolate-net`; unlike
-ordinary compatibility mode it never falls back to unsandboxed execution.
-Only the selected socket is imported. A fresh, private `XDG_RUNTIME_DIR` is
-provided; the host runtime directory, session bus, keyrings, and Kepr sockets
-are not imported, and existing credential masks remain in force. Direct
-network access is unavailable; traffic must use the session gate.
-
-Wayland requires an owner-only, non-symlink `XDG_RUNTIME_DIR` and a live,
-user-owned `wayland-N` socket directly inside it. An absolute
-`WAYLAND_DISPLAY` is accepted only when it names that socket. The child gets
-a remapped runtime/socket path, not the host path.
-
-X11 accepts local `DISPLAY=:N[.SCREEN]` or `unix:N[.SCREEN]` with an accessible
-filesystem socket `/tmp/.X11-unix/XN`. TCP/SSH-forwarded displays and
-abstract-only sockets are refused; network isolation blocks fallback to
-host abstract sockets. `XAUTHORITY` (otherwise `$HOME/.Xauthority`) must be
-an owner-only, non-symlink regular file containing an unambiguous local
-`MIT-MAGIC-COOKIE-1` entry for the chosen display. Only that entry is staged
-inside the namespace, not the whole authorization file. Missing endpoints,
-unsupported authorization, symlinks, traversal, or changed socket identities
-stop launch with an error; Kepr never changes compositor or X11 configuration.
+Compatibility-mode cache masking covers known credential paths and their
+canonical targets, including SQLite sidecars; it is not an exhaustive secret
+scan. Discovered credential caches prohibit an unsandboxed fallback. An
+OMP/OpenCode database mixing settings and authentication is refused for its
+own compatibility-mode consumer instead of being blanked or copied. Use the
+protected private-home workspace with an API-key grant. Arbitrary helper/plugin
+credentials, inactive/custom profiles, and unrecognized database names are not
+covered by the compatibility-mode cache list.
 
 ## What the agent can change: the workspace snapshot
 
@@ -707,6 +706,10 @@ kepr exec --env DEPLOY_TOKEN --mask -- ./deploy.sh
   only public roots. A root-owned CA setting is planned.
 - **Root:** an attacker with root on the running machine can read any
   process's memory. Run agents as your normal user.
+- **Persisted account logins:** local OAuth token files/databases are not
+  automatically migrated into or encrypted by Kepr. Owner-only permissions
+  do not stop another process running as the owner; use the protected private
+  workspace and an explicitly supported broker/API-key route.
 - **Use, not read:** an agent can still make calls with the key toward its
   bound provider. It cannot copy it or send it anywhere else.
 - **FIDO2:** sealed keys can't require a FIDO2 touch yet (use

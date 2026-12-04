@@ -16,8 +16,9 @@ use crate::client;
 
 #[path = "cli_agent_launch.rs"]
 mod launch;
-pub(crate) use launch::{build_env, decide_sandbox, harness_sandbox, SandboxMode};
-pub use launch::reserved_environment_name;
+pub(crate) use launch::reserved_environment_name;
+pub use launch::{build_env, SandboxMode};
+use launch::{decide_sandbox, harness_sandbox, run_workspace_command};
 #[path = "cli_agent_run_env.rs"]
 mod env;
 pub use env::keep_safe_env;
@@ -61,7 +62,6 @@ pub fn routes_for(
     }
     Ok(routes)
 }
-
 
 pub fn cmd_run(
     harness: &str,
@@ -119,10 +119,26 @@ pub fn cmd_run(
         }
         None => None,
     };
+    // Retain only path controls before the harness allowlist drops unrelated
+    // overrides; those caches must still be hidden from the selected harness.
+    let credential_env = if private.is_none() {
+        match crate::cli_sandbox_auth::environment() {
+            Ok(env) => env,
+            Err(error) => return Response::fail(error),
+        }
+    } else {
+        Vec::new()
+    };
     let sandbox = if private.is_some() {
         true
     } else {
-        match harness_sandbox(harness, mode).and_then(|m| decide_sandbox(m, isolate_net)) {
+        if let Err(error) = crate::cli_sandbox_auth::validate_selected(harness, &credential_env) {
+            return Response::fail(error);
+        }
+        match harness_sandbox(harness, mode)
+            .and_then(|m| launch::cache_sandbox(m, &credential_env))
+            .and_then(|m| decide_sandbox(m, isolate_net))
+        {
             Ok(s) => s,
             Err(e) => return Response::fail(e),
         }
@@ -178,7 +194,7 @@ pub fn cmd_run(
             crate::cli_gatex::dbuser::apply(&mut routes, &session.db_users)?; // T13.02
         }
         kepr_core::gate_protocol::validate_routes(&routes)?;
-        Ok(routes)
+        crate::cli_repo_guard::filter_routes(routes)
     })();
     let routes = match routes {
         Ok(r) => r,
@@ -198,20 +214,27 @@ pub fn cmd_run(
         harness: Some(adapter.harness.to_string()), // T7.10
         privacy,
     };
-    let (gate_port, placeholders, ca_pem, db_ports) = match client::send_request(&req) {
-        Ok(Response::GateStarted {
-            port,
-            placeholders,
-            extras,
-            ..
-        }) => {
-            if let Err(error) = launch::confirm_privacy(requested_privacy, extras.privacy) {
-                return Response::fail(error);
+    let (gate_port, placeholders, ca_pem, db_ports, capability) =
+        match client::send_request(&req) {
+            Ok(Response::GateStarted {
+                port,
+                placeholders,
+                extras,
+                ..
+            }) => {
+                if let Err(error) = launch::confirm_privacy(requested_privacy, extras.privacy) {
+                    return Response::fail(error);
+                }
+                session.announce(extras.session.as_deref());
+                crate::cli_policy::label_session(extras.session.as_deref(), harness); // T9.07
+                (
+                    port,
+                    placeholders,
+                    extras.ca_pem,
+                    extras.db_ports,
+                    extras.capability,
+                )
             }
-            session.announce(extras.session.as_deref());
-            crate::cli_policy::label_session(extras.session.as_deref(), harness); // T9.07
-            (port, placeholders, extras.ca_pem, extras.db_ports)
-        }
         Ok(Response::Err { error }) if private.is_some() && explicit_argv => {
             let _ = error;
             workspace::run(private.unwrap(), adapter, harness)
@@ -225,6 +248,7 @@ pub fn cmd_run(
     let shadowed = crate::cli_agent_egress::shadowed(&placeholders);
     let drop_var = |k: &str| {
         k == "KEPR_GATE_URL"
+            || k == "KEPR_GATE_CAPABILITY"
             || k == "KEPR_AGENT_HARNESS"
             || k.starts_with("KEPR_OMP_")
             || (harness == "omp" && all_routes.iter().any(|r| r.cred == k))
@@ -241,6 +265,9 @@ pub fn cmd_run(
         ));
     }
     let mut env = build_env(adapter, gate_port, &placeholders, inherited.into_iter());
+    if let Some(cap) = capability {
+        env.push(("KEPR_GATE_CAPABILITY".into(), cap.as_str().to_string()));
+    }
     if harness == "omp" && private.is_none() {
         let Some(home) = std::env::var_os("HOME") else {
             return Response::fail("HOME is required to locate OMP configuration");
@@ -316,6 +343,15 @@ pub fn cmd_run(
         match crate::cli_agent_sandbox::Plan::new(argv, env, gate_port, isolate_net) {
             Ok(mut plan) => {
                 plan.display = display;
+                match crate::cli_sandbox_auth::hidden_cstrings(
+                    &credential_env,
+                    &crate::cli_agent_sandbox::hide_dirs(),
+                ) {
+                    Ok(files) => plan.hide_files.extend(files),
+                    Err(error) => return Response::fail(error),
+                }
+                plan.hide_files.sort();
+                plan.hide_files.dedup();
                 // Database and tunnel ports are relayed into an isolated netns too.
                 plan.extra_ports = db_ports.values().copied().collect();
                 crate::cli_agent_sandbox::run(plan)
@@ -323,11 +359,10 @@ pub fn cmd_run(
             Err(e) => return Response::fail(e),
         }
     }
-    let err = Command::new(&argv[0])
-        .args(&argv[1..])
-        .env_clear()
-        .envs(env)
-        .exec();
+    let mut command = Command::new(&argv[0]);
+    command.args(&argv[1..]).env_clear().envs(env);
+    launch::private_creation(&mut command);
+    let err = command.exec();
     Response::fail(format!("exec {} failed: {err}", argv[0]))
 }
 
