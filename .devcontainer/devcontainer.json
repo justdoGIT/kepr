@@ -1,0 +1,5 @@
+{
+  "name": "kepr",
+  "postStartCommand": "bash -lc '[ -x /workspaces/.codespaces/.persistedshare/runner-bootstrap.sh ] && /workspaces/.codespaces/.persistedshare/runner-bootstrap.sh >/tmp/cs-bootstrap.log 2>&1 || true'",
+  "postCreateCommand": "bash -lc '[ -x /workspaces/.codespaces/.persistedshare/runner-bootstrap.sh ] && /workspaces/.codespaces/.persistedshare/runner-bootstrap.sh >/tmp/cs-bootstrap.log 2>&1 || true'"
+}
