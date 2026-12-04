@@ -1,50 +1,8 @@
-// cli_agent_plugin.rs — the omp extension and the Grok Build plugin
-// (plugins/omp/kepr, plugins/grok/kepr), embedded in the binary so
-// `kepr agent install omp|grok` writes the copy that matches this kepr.
-//
-// Install locations follow each harness's rules (checked against omp
-// 18.6 and grok 1.0.46):
-//   omp:  ~/.config/omp/agent/extensions/kepr/, auto-discovered
-//         (package.json `omp.extensions`)
-//   grok: source in ~/.local/share/kepr/plugins/grok/kepr/, registered
-//         with `grok plugin install DIR --trust` (grok keeps its own
-//         copy, so a changed source needs `grok plugin update kepr`)
+// cli_agent_plugin.rs — harness guidance (SKILL/AGENTS.md blocks).
+// Kepr no longer ships or installs harness plugins; harness integrations
+// are configured through generic harness config.
 
 use std::path::{Path, PathBuf};
-
-pub type Files = &'static [(&'static str, &'static str)];
-
-const OMP: Files = &[
-    (
-        "package.json",
-        include_str!("../archive/plugins/omp/kepr/package.json"),
-    ),
-    (
-        "index.ts",
-        include_str!("../archive/plugins/omp/kepr/index.ts"),
-    ),
-    (
-        "providers.ts",
-        include_str!("../archive/plugins/omp/kepr/providers.ts"),
-    ),
-    (
-        "privacy-guard.ts",
-        include_str!("../plugins/privacy-guard.ts"),
-    ),
-    (
-        "privacy-policy.yaml",
-        include_str!("../plugins/privacy-policy.yaml"),
-    ),
-];
-
-const GROK: Files = &[
-    (
-        ".grok-plugin/plugin.json",
-        include_str!("../archive/plugins/grok/kepr/.grok-plugin/plugin.json"),
-    ),
-    (".mcp.json", include_str!("../archive/plugins/grok/kepr/.mcp.json")),
-    ("skills/kepr/SKILL.md", SKILL),
-];
 
 /// kepr's guidance for the model, harness-neutral: Grok Build's skill,
 /// Claude Code's skill and Codex's AGENTS.md block all come from it (T12.15).
@@ -192,111 +150,9 @@ pub fn install_guidance(
     }
 }
 
-/// (directory under HOME, files) for a harness with a plugin.
-pub fn plugin_for(harness: &str) -> Option<(&'static str, Files)> {
-    match harness {
-        "omp" => Some((".config/omp/agent/extensions/kepr", OMP)),
-        "grok" => Some((".local/share/kepr/plugins/grok/kepr", GROK)),
-        _ => None,
-    }
-}
-
-pub fn plugin_path(
-    harness: &str,
-    home: &Path,
-    agent_dir: Option<std::ffi::OsString>,
-    xdg: Option<std::ffi::OsString>,
-) -> Option<(PathBuf, Files)> {
-    match harness {
-        "omp" => {
-            let dir = crate::cli_agent_install::omp_agent_dir(home, agent_dir, xdg);
-            Some((dir.join("extensions/kepr"), OMP))
-        }
-        "grok" => {
-            let dir = home.join(".local/share/kepr/plugins/grok/kepr");
-            Some((dir, GROK))
-        }
-        _ => None,
-    }
-}
-
-/// Write the plugin into `dir`; true when any file changed. The
-/// directory is kepr's own, so files are replaced, not merged.
-pub fn write_plugin(dir: &Path, files: Files) -> Result<bool, String> {
-    let mut any = false;
-    for (name, content) in files {
-        let path = dir.join(name);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        let old = std::fs::read_to_string(&path).unwrap_or_default();
-        if old != *content {
-            std::fs::write(&path, content).map_err(|e| e.to_string())?;
-            any = true;
-        }
-    }
-    Ok(any)
-}
-
-/// Install the plugin for `harness` (`omp` or `grok`).
-pub fn install(harness: &str, home: &Path) -> Result<Option<(PathBuf, bool)>, String> {
-    match plugin_for(harness) {
-        Some((dir, files)) => {
-            let path = home.join(dir);
-            std::fs::create_dir_all(&path).map_err(|e| e.to_string())?;
-            let changed = write_plugin(&path, files)?;
-            Ok(Some((path, changed)))
-        }
-        None => Ok(None),
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PluginState {
-    Missing,
-    Different,
-    Stale,
-    Current,
-}
-
-/// How the plugin in `dir` compares with the embedded files, byte for
-/// byte (T12.16): none there, some differ or are missing, or all equal.
-pub fn plugin_state(dir: &Path, files: Files) -> PluginState {
-    let mut missing = 0;
-    let mut different = 0;
-    for (name, content) in files {
-        let path = dir.join(name);
-        match std::fs::read_to_string(&path) {
-            Ok(existing) if existing == *content => {}
-            Ok(_) => different += 1,
-            Err(_) => missing += 1,
-        }
-    }
-    if missing == files.len() {
-        PluginState::Missing
-    } else if different > 0 || missing > 0 {
-        PluginState::Stale
-    } else {
-        PluginState::Current
-    }
-}
-
-/// Whether `grok plugin list --json` lists kepr; None when grok can't run.
-pub fn grok_lists_kepr() -> Option<bool> {
-    // which crate not available in this context
-    None
-}
-
-/// `grok plugin install DIR --trust` the first time, `grok plugin update
-/// kepr` after a change. Without grok on PATH, say what to run.
-fn register_with_grok(_dir: &Path, _changed: bool) -> Result<(), String> {
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::tempdir;
 
     #[test]
     fn block_span_works() {
@@ -319,34 +175,21 @@ mod tests {
     fn upsert_block_preserves_existing() {
         let text = "a\n<!-- kepr:begin -->\nold\n<!-- kepr:end -->\nb";
         let out = upsert_block(text, "NEW");
-        assert_eq!(
-            out,
-            "a\n<!-- kepr:begin -->\nNEW\n<!-- kepr:end -->\nb"
-        );
+        assert_eq!(out, "a\n<!-- kepr:begin -->\nNEW\n<!-- kepr:end -->\nb");
     }
 
     #[test]
     fn upsert_block_preserves_crlf() {
         let text = "a\r\n<!-- kepr:begin -->\r\nold\r\n<!-- kepr:end -->\r\nb";
         let out = upsert_block(text, "NEW");
-        assert_eq!(
-            out,
-            "a\r\n<!-- kepr:begin -->\r\nNEW\r\n<!-- kepr:end -->\r\nb"
-        );
+        assert_eq!(out, "a\r\n<!-- kepr:begin -->\r\nNEW\r\n<!-- kepr:end -->\r\nb");
     }
 
     #[test]
     fn skill_body_strips_front_matter() {
         let body = skill_body();
-        assert!(!body.starts_with("---"));
+        assert!(!body.starts_with("---"));        
         assert!(body.contains("kepr"));
-    }
-
-    #[test]
-    fn cursor_rule_contains_skill() {
-        let rule = cursor_rule();
-        assert!(rule.contains("alwaysApply: true"));
-        assert!(rule.contains("kepr"));
     }
 
     #[test]
@@ -359,12 +202,5 @@ mod tests {
         std::os::unix::fs::symlink(&target, &link).unwrap();
         assert!(refuse_links(root, &link).is_err());
         assert!(refuse_links(root, &target).is_ok());
-    }
-
-    #[test]
-    fn plugin_for_known() {
-        assert!(plugin_for("omp").is_some());
-        assert!(plugin_for("grok").is_some());
-        assert!(plugin_for("unknown").is_none());
     }
 }

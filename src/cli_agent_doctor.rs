@@ -13,7 +13,6 @@ use std::path::{Path, PathBuf};
 use kepr_core::protocol::Response;
 
 use crate::cli_agent_install::{upsert_grok, upsert_omp};
-use crate::cli_agent_plugin::{plugin_state, PluginState};
 use crate::cli_ui;
 
 #[path = "cli_agent_doctor_startup.rs"]
@@ -61,17 +60,12 @@ pub struct Report {
     port: Option<u16>,
     config_path: PathBuf,
     config: Check,
-    plugin_dir: PathBuf,
-    plugin: PluginState,
-    /// grok only: whether `grok plugin list` shows kepr; None when grok
-    /// isn't on PATH (a note, not a problem).
-    registered: Option<bool>,
     startup: Option<Result<(), String>>,
 }
 
 impl Report {
     fn installed(&self) -> bool {
-        !matches!(self.config, Check::NotInstalled) || self.plugin != PluginState::Missing
+        !matches!(self.config, Check::NotInstalled)
     }
 
     fn fix(&self) -> String {
@@ -87,20 +81,11 @@ impl Report {
             return Vec::new();
         }
         let mut p = Vec::new();
-        let (cfg, dir) = (self.config_path.display(), self.plugin_dir.display());
+        let cfg = self.config_path.display();
         match &self.config {
             Check::Problem(m) => p.push(format!("{cfg} {m}")),
             Check::NotInstalled => p.push(format!("{cfg} is missing")),
             Check::Ok(_) => {}
-        }
-        match self.plugin {
-            PluginState::Missing => p.push(format!("kepr plugin missing ({dir})")),
-            PluginState::Stale => p.push(format!("kepr plugin out of date ({dir})")),
-            PluginState::Different => p.push(format!("kepr plugin differs from embedded ({dir})")),
-            PluginState::Current => {}
-        }
-        if self.registered == Some(false) {
-            p.push("grok does not list the kepr plugin (grok plugin list)".into());
         }
         let fix = self.fix();
         let mut problems: Vec<_> = p.into_iter().map(|m| format!("{m} — fix: {fix}")).collect();
@@ -120,19 +105,10 @@ impl Report {
         if let Check::Ok(m) = &self.config {
             cli_ui::ok(&format!("{h}: {} {m}", self.config_path.display()));
         }
-        if self.plugin == PluginState::Current {
-            let dir = self.plugin_dir.display();
-            cli_ui::ok(&format!("{h}: kepr plugin current ({dir})"));
-        }
         if matches!(&self.startup, Some(Ok(()))) {
             cli_ui::ok(&format!(
                 "{h}: gate startup ready (credential-free diagnostic)"
             ));
-        }
-        match (h, self.registered) {
-            ("grok", Some(true)) => cli_ui::ok("grok: kepr plugin registered"),
-            ("grok", None) => cli_ui::info("grok: grok not on PATH; registration not checked"),
-            _ => {}
         }
         for p in self.problems() {
             cli_ui::err(&format!("{h}: {p}"));
@@ -140,17 +116,12 @@ impl Report {
     }
 }
 
-pub fn reports(
-    home: &Path,
-    port: Option<u16>,
-    grok_lists: &dyn Fn() -> Option<bool>,
-) -> Vec<Report> {
+pub fn reports(home: &Path, port: Option<u16>) -> Vec<Report> {
     reports_at(
         home,
         port,
         std::env::var_os("PI_CODING_AGENT_DIR"),
         std::env::var_os("XDG_CONFIG_HOME"),
-        grok_lists,
         &startup::check,
     )
 }
@@ -160,18 +131,11 @@ fn reports_at(
     port: Option<u16>,
     agent_dir: Option<std::ffi::OsString>,
     xdg: Option<std::ffi::OsString>,
-    grok_lists: &dyn Fn() -> Option<bool>,
     gate_startup: &dyn Fn(&str) -> Result<(), String>,
 ) -> Vec<Report> {
     HARNESSES
         .iter()
-        .filter_map(|&(harness, rel, upsert)| {
-            let (plugin_dir, files) = crate::cli_agent_plugin::plugin_path(
-                harness,
-                home,
-                agent_dir.clone(),
-                xdg.clone(),
-            )?;
+        .map(|&(harness, rel, upsert)| {
             let config_path = if harness == "omp" {
                 crate::cli_agent_install::omp_config(home, agent_dir.clone(), xdg.clone())
             } else {
@@ -182,18 +146,12 @@ fn reports_at(
                 port,
                 config: read_config(&config_path, port, upsert),
                 config_path,
-                plugin: plugin_state(&plugin_dir, files),
-                plugin_dir,
-                registered: None,
                 startup: None,
             };
-            if harness == "grok" && r.installed() {
-                r.registered = grok_lists();
-            }
             if r.installed() {
                 r.startup = Some(gate_startup(harness));
             }
-            Some(r)
+            r
         })
         .collect()
 }
@@ -242,7 +200,7 @@ pub fn cmd_doctor(raw: &[String]) -> Response {
     let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
         return Response::fail("HOME is not set");
     };
-    let reports = reports(&home, port, &crate::cli_agent_plugin::grok_lists_kepr);
+    let reports = reports(&home, port);
     if !(json || cli_ui::json_mode()) {
         reports.iter().for_each(Report::render);
     }

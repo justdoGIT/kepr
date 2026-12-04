@@ -18,7 +18,7 @@ use crate::client;
 mod launch;
 pub(crate) use launch::reserved_environment_name;
 pub use launch::{build_env, SandboxMode};
-use launch::{decide_sandbox, harness_sandbox, run_workspace_command};
+use launch::{decide_sandbox, harness_sandbox};
 #[path = "cli_agent_run_env.rs"]
 mod env;
 pub use env::keep_safe_env;
@@ -289,7 +289,7 @@ pub fn cmd_run(
         &db_ports,
     ));
     env.extend(crate::cli_gatex::tunnel::env(&db_ports));
-    // Lets harness plugins (plugins/omp, plugins/grok) find the gate.
+    // Lets harness integrations find the gate.
     env.push((
         "KEPR_GATE_URL".into(),
         format!("http://127.0.0.1:{gate_port}"),
