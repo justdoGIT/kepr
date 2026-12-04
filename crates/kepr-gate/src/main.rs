@@ -91,6 +91,7 @@ fn main() -> ExitCode {
                 placeholders: std::collections::HashMap::new(),
                 ca_pem: None,
                 db_ports: std::collections::HashMap::new(),
+                capability: None,
                 error: Some(reason.into()),
             };
             if let Ok(line) = serde_json::to_string(&report) {

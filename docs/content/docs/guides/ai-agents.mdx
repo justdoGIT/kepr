@@ -140,6 +140,41 @@ Both adapters execute a program named `grok`, so ensure your `PATH` selects
 the intended implementation. Community grok-cli needs no install step and
 receives `GROK_API_KEY`, `XAI_API_KEY`, and `GROK_BASE_URL` for its session.
 
+### Configure another harness
+
+For a client that accepts its API key and base URL through environment
+variables, a data-only profile is enough; no harness-specific plugin is
+required. Create `${XDG_CONFIG_HOME:-~/.config}/kepr/harnesses/example.toml`:
+
+```toml
+program = "example-agent"
+
+[[routes]]
+provider = "openai"
+credential = "OPENAI_API_KEY"
+key_env = "EXAMPLE_API_KEY"
+base_url_env = "EXAMPLE_BASE_URL"
+path = "/v1"
+```
+
+Run `kepr agent add OPENAI_API_KEY --for openai` yourself, then
+`kepr agent run example`. The profile holds names only, never a key or a
+real provider URL. Kepr supplies a session placeholder and a local gate URL.
+Add more `[[routes]]` tables for additional providers. For a custom
+destination, use `host = "api.example.com"` instead of `provider`; the
+credential must still be sealed to that exact HTTPS host. Protected launches
+only allow destinations covered by the privacy policy.
+
+The profile name uses lowercase letters, digits, `_`, or `-`. `program` is a
+single executable name on `PATH`; arguments can follow `--`. Built-in harnesses
+retain their own protections and cannot be replaced by profiles. Environment
+names reserved for the sandbox, proxy, or runtime controls are rejected.
+Protected launches use a fresh home and do not copy the harness's host config.
+This profile does not install conversation or tool hooks; harnesses that need
+those checks still require an integration supported by that harness.
+
+### Built-in harness configuration
+
 `kepr agent install omp|grok|opencode` updates the harness integration,
 backing up changed existing config files before writing. Default gate ports
 are **dynamic per session**; do not hard-code port 7878. OMP's plugin uses

@@ -34,16 +34,38 @@ pub struct Route {
     pub slot: u16,
 }
 
+fn capability_ok(state: &State, req: &Request<Incoming>) -> bool {
+    let Some(expected) = state.capability.as_ref() else {
+        return true;
+    };
+    let Some(given) = req
+        .headers()
+        .get(hyper::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+    else {
+        return false;
+    };
+    kepr_core::http_lite::ct_eq(given.as_bytes(), expected.as_str().as_bytes())
+}
+
 pub async fn handle(
     state: Arc<State>,
     req: Request<Incoming>,
 ) -> Result<Response<Body>, Infallible> {
-    if req.method() == hyper::Method::CONNECT {
-        return Ok(crate::egress::connect(state, req).await);
-    }
     let path = req.uri().path().to_string();
     if path == "/__kepr/health" {
         return Ok(json(StatusCode::OK, "\"ok\"".into()));
+    }
+    if !capability_ok(&state, &req) {
+        return Ok(kepr_error(
+            StatusCode::UNAUTHORIZED,
+            "kepr",
+            "invalid or missing gate capability",
+        ));
+    }
+    if req.method() == hyper::Method::CONNECT {
+        return Ok(crate::egress::connect(state, req).await);
     }
     let Some((pname, rest)) = routes::split_path(&path) else {
         return Ok(kepr_error(
@@ -105,6 +127,13 @@ async fn proxy_request_to_with_slot(
     req: Request<Incoming>,
     slot: Option<u16>,
 ) -> Result<Response<Body>, Infallible> {
+    if !capability_ok(&state, &req) {
+        return Ok(kepr_error(
+            StatusCode::UNAUTHORIZED,
+            "kepr",
+            "invalid or missing gate capability",
+        ));
+    }
     if state.privacy.enabled()
         && (!kepr_core::privacy::supports_provider(pname)
             || host
@@ -158,6 +187,18 @@ async fn proxy_request_to_with_slot(
     };
 
     let (mut parts, body) = req.into_parts();
+    if let Some(expected) = state.capability.as_ref() {
+        if let Some(given) = parts
+            .headers
+            .get(hyper::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+        {
+            if kepr_core::http_lite::ct_eq(given.as_bytes(), expected.as_str().as_bytes()) {
+                parts.headers.remove(hyper::header::AUTHORIZATION);
+            }
+        }
+    }
     let bytes = match Limited::new(body, MAX_BODY).collect().await {
         Ok(c) => c.to_bytes(),
         Err(_) => {
@@ -1193,5 +1234,86 @@ mod tests {
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
         assert!(seen.try_recv().is_ok());
         assert!(seen.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn capability_required_and_not_forwarded() {
+        let (tx, mut rx) = mpsc::channel::<String>(1);
+        let upstream = tokio::spawn(async move {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = l.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                let (mut s, _) = l.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = s.read(&mut buf).await.unwrap();
+                tx.send(String::from_utf8_lossy(&buf[..n]).into_owned())
+                    .await
+                    .unwrap();
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+                    .await;
+            });
+            format!("http://127.0.0.1:{port}")
+        })
+        .await
+        .unwrap();
+
+        let cache = Arc::new(Cache::new(Box::new(Fixed), DEFAULT_TTL));
+        let mut routes = HashMap::new();
+        routes.insert(
+            "anthropic".into(),
+            Route {
+                cred: "ANTHROPIC_API_KEY".into(),
+                slot: 0,
+            },
+        );
+        let cap = "cap-test-1234";
+        let state = State::new(SID.into(), SplitKey::new(&KEY).unwrap(), routes, cache)
+            .with_test_upstream(upstream)
+            .with_capability(Some(ZeroString::from_string(cap.into())));
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(serve(l, Arc::new(state)));
+
+        let client: PlainClient<HttpConnector, Full<Bytes>> =
+            PlainClient::builder(hyper_util::rt::TokioExecutor::new()).build_http();
+
+        let health = Request::get(format!("{addr}/__kepr/health"))
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let resp = client.request(health).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let ph = placeholder::make(&KEY, SID, 0);
+        let no_cap = Request::post(format!("{addr}/anthropic/v1/messages"))
+            .header("x-api-key", &ph)
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from("{}")))
+            .unwrap();
+        let resp = client.request(no_cap).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        let wrong = Request::post(format!("{addr}/anthropic/v1/messages"))
+            .header("authorization", "Bearer wrong")
+            .header("x-api-key", &ph)
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from("{}")))
+            .unwrap();
+        let resp = client.request(wrong).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        let ok = Request::post(format!("{addr}/anthropic/v1/messages"))
+            .header("authorization", format!("Bearer {cap}"))
+            .header("x-api-key", &ph)
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from("{}")))
+            .unwrap();
+        let resp = client.request(ok).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let wire = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!wire.contains(cap));
     }
 }

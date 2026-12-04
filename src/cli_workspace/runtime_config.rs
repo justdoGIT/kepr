@@ -1,32 +1,10 @@
 //! Generate session configuration; never copy host auth, history or credentials.
 
 use super::{
-    io::{self, Dir},
+    io::{self},
     session::Session,
 };
 use crate::cli_sandbox_workspace::{VIRTUAL_ROOT, WORKSPACE};
-use std::io::Read;
-
-const MAX_HOOK_BINARY_BYTES: usize = 128 * 1024 * 1024;
-const OMP: &[(&str, &str)] = &[
-    (
-        "package.json",
-        include_str!("../../plugins/omp/kepr/package.json"),
-    ),
-    ("index.ts", include_str!("../../plugins/omp/kepr/index.ts")),
-    (
-        "providers.ts",
-        include_str!("../../plugins/omp/kepr/providers.ts"),
-    ),
-    (
-        "privacy-guard.ts",
-        include_str!("../../plugins/privacy-guard.ts"),
-    ),
-    (
-        "privacy-policy.yaml",
-        include_str!("../../plugins/privacy-policy.yaml"),
-    ),
-];
 
 fn replace(env: &mut Vec<(String, String)>, key: &str, value: String) {
     env.retain(|(name, _)| name != key);
@@ -96,20 +74,6 @@ fn private_env(harness: &str, port: u16, prefix: &str, ca: bool, env: &mut Vec<(
     }
 }
 
-fn hook_binary(dir: &Dir) -> Result<(), &'static str> {
-    // proc supplies the currently executing, trusted kepr image, not its memory.
-    let file = std::fs::File::open("/proc/self/exe")
-        .map_err(|_| "private workspace hook image unavailable")?;
-    let mut bytes = Vec::new();
-    file.take(MAX_HOOK_BINARY_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| "private workspace hook image unreadable")?;
-    if bytes.len() > MAX_HOOK_BINARY_BYTES {
-        return Err("private workspace hook image byte limit reached");
-    }
-    dir.write_named("kepr", &bytes, 0o500)
-}
-
 pub(super) fn stage(
     session: &Session,
     harness: &str,
@@ -138,21 +102,23 @@ pub(super) fn stage(
         config.write_named("gate-ca.crt", ca.as_bytes(), 0o400)?;
     }
     if harness == "omp" {
-        hook_binary(&config.new_child("bin")?)?;
-        let plugin = config.new_child("omp")?;
-        for (name, text) in OMP {
-            plugin.write_named(name, text.as_bytes(), 0o400)?;
-        }
         let agent = home.new_child("omp")?;
-        agent.write_named("models.yml", b"providers: {}\n", 0o600)?;
-        let extensions = agent.new_child("extensions")?;
-        let target = std::ffi::CString::new(format!("{prefix}/omp"))
-            .map_err(|_| "private workspace hook path invalid")?;
-        // SAFETY: a trusted generated target and constant name under our owned FD.
-        if unsafe { libc::symlinkat(target.as_ptr(), extensions.fd(), c"kepr".as_ptr()) } != 0 {
-            return Err("private workspace hook registration failed");
+        if port == 0 && ca.is_none() {
+            // Gate-less fallback (no sealed cloud credentials): prefer a local
+            // provider so the workspace is still usable offline/on-host.
+            agent.write_named(
+                "models.yml",
+                b"providers:\n  local-decider:\n    baseUrl: http://127.0.0.1:8710\n    api: typesafe\n    auth: none\n    models:\n      - id: decider-qwen35-2b\n        name: Local Decider (Qwen3.5-2B readout)\n        contextWindow: 8192\n        maxTokens: 1\n",
+                0o600,
+            )?;
+            agent.write_named(
+                "config.yml",
+                b"defaultProvider: local-decider\ndefaultModel: decider-qwen35-2b\nmodelRoles:\n  default: local-decider/decider-qwen35-2b\n  smol: local-decider/decider-qwen35-2b\n",
+                0o600,
+            )?;
+        } else {
+            agent.write_named("models.yml", b"providers: {}\n", 0o600)?;
         }
-        extensions.sync()?;
     } else if harness == "codex" {
         home.new_child("codex")?.write_named(
             "AGENTS.md",

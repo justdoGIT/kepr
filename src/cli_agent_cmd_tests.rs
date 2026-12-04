@@ -138,3 +138,20 @@ fn unknown_verb_is_an_error() {
         other => panic!("{other:?}"),
     }
 }
+
+#[test]
+fn display_is_explicit_compatibility_only_and_requires_network_isolation() {
+    assert!(parse(&v(&["run", "opencode"])).unwrap().session.display.is_none());
+    for backend in ["wayland", "x11"] {
+        let args = parse(&v(&["run", "opencode", "--compatibility", "--display", backend])).unwrap();
+        assert_eq!(args.session.display.as_deref(), Some(backend));
+        assert!(args.isolate_net);
+        assert!(!args.strict_sandbox);
+        assert!(parse(&v(&["run", "opencode", "--display", backend])).is_err());
+        assert!(parse(&v(&["run", "opencode", "--compatibility", "--no-sandbox", "--display", backend])).is_err());
+        assert!(parse(&v(&["add", "K", "--display", backend])).is_err());
+    }
+    assert!(parse(&v(&["run", "opencode", "--compatibility", "--display"])).is_err());
+    assert!(parse(&v(&["run", "opencode", "--compatibility", "--display", "other"])).is_err());
+    assert!(parse(&v(&["run", "opencode", "--compatibility", "--display", "x11", "--display", "wayland"])).is_err());
+}

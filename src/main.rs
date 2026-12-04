@@ -41,7 +41,6 @@ mod cli_fido2;
 mod cli_health;
 mod cli_help;
 mod cli_history;
-mod cli_hook;
 mod cli_import;
 mod cli_import_parse;
 mod cli_inject;
@@ -130,10 +129,6 @@ fn main() {
     cli_session::profile::apply(); // T11.16: --profile / KEPR_PROFILE
     let raw: Vec<String> = std::env::args().collect();
     if let Some(pos) = raw.iter().skip(1).position(|a| !a.starts_with("--")) {
-        // Harness hooks speak exit codes, not Responses.
-        if raw[pos + 1] == "hook" {
-            std::process::exit(cli_hook::cmd_hook(&raw[pos + 2..]));
-        }
         let verb = raw[pos + 1].as_str();
         if cli_extra::VERBS.contains(&verb) || cli_more::is_verb(verb) {
             cli_mode::init_from_argv(&raw);

@@ -31,6 +31,7 @@ pub(crate) fn start(
         privacy,
         session_id: random_hex(8)?.as_str().to_string(),
         session_key_hex: random_hex(32)?,
+        capability: Some(random_hex(32)?),
         routes: routes.to_vec(),
         port,
         limits,
@@ -78,6 +79,7 @@ pub(crate) fn start(
             ca_pem: ready.ca_pem,
             db_ports: ready.db_ports,
             session: Some(session),
+            capability: ready.capability,
         }),
     })
 }
