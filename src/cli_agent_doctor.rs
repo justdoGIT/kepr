@@ -93,6 +93,7 @@ impl Report {
         match self.plugin {
             PluginState::Missing => p.push(format!("kepr plugin missing ({dir})")),
             PluginState::Stale => p.push(format!("kepr plugin out of date ({dir})")),
+            PluginState::Different => p.push(format!("kepr plugin differs from embedded ({dir})")),
             PluginState::Current => {}
         }
         if self.registered == Some(false) {

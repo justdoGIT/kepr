@@ -11,12 +11,12 @@ const MAX_HOOK_BINARY_BYTES: usize = 128 * 1024 * 1024;
 const OMP: &[(&str, &str)] = &[
     (
         "package.json",
-        include_str!("../../plugins/omp/kepr/package.json"),
+        include_str!("../../archive/plugins/omp/kepr/package.json"),
     ),
-    ("index.ts", include_str!("../../plugins/omp/kepr/index.ts")),
+    ("index.ts", include_str!("../../archive/plugins/omp/kepr/index.ts")),
     (
         "providers.ts",
-        include_str!("../../plugins/omp/kepr/providers.ts"),
+        include_str!("../../archive/plugins/omp/kepr/providers.ts"),
     ),
 ];
 
@@ -135,7 +135,22 @@ pub(super) fn stage(
             plugin.write_named(name, text.as_bytes(), 0o400)?;
         }
         let agent = home.new_child("omp")?;
-        agent.write_named("models.yml", b"providers: {}\n", 0o600)?;
+        if port == 0 && ca.is_none() {
+            // Gate-less fallback (no sealed cloud credentials): prefer a local
+            // provider so the workspace is still usable offline/on-host.
+            agent.write_named(
+                "models.yml",
+                b"providers:\n  local-decider:\n    baseUrl: http://127.0.0.1:8710\n    api: typesafe\n    auth: none\n    models:\n      - id: decider-qwen35-2b\n        name: Local Decider (Qwen3.5-2B readout)\n        contextWindow: 8192\n        maxTokens: 1\n",
+                0o600,
+            )?;
+            agent.write_named(
+                "config.yml",
+                b"defaultProvider: local-decider\ndefaultModel: decider-qwen35-2b\nmodelRoles:\n  default: local-decider/decider-qwen35-2b\n  smol: local-decider/decider-qwen35-2b\n",
+                0o600,
+            )?;
+        } else {
+            agent.write_named("models.yml", b"providers: {}\n", 0o600)?;
+        }
         let extensions = agent.new_child("extensions")?;
         let target = std::ffi::CString::new(format!("{prefix}/omp"))
             .map_err(|_| "private workspace hook path invalid")?;
