@@ -37,7 +37,7 @@ fn real_keys_in_the_environment_are_withheld() {
 }
 use super::*;
 
-fn claude() -> &'static Adapter {
+fn claude() -> &'static Adapter<'static> {
     cli_agent_adapters::lookup("claude").unwrap()
 }
 
@@ -91,6 +91,12 @@ fn inherited_environment_is_allowlisted_before_harness_contracts_are_added() {
         ("EMAIL", "operator@example.test"),
         ("GIT_AUTHOR_EMAIL", "operator@example.test"),
         ("DBUS_SESSION_BUS_ADDRESS", "unix:abstract=/tmp/session-bus"),
+        ("WAYLAND_DISPLAY", "wayland-0"),
+        ("WAYLAND_SOCKET", "7"),
+        ("DISPLAY", ":0"),
+        ("XAUTHORITY", "/home/operator/.Xauthority"),
+        ("XDG_RUNTIME_DIR", "/run/user/1000"),
+        ("XDG_SESSION_TYPE", "wayland"),
     ]
     .map(|(k, v)| (k.to_string(), v.to_string()));
     let env = build_env(claude(), 7000, &HashMap::new(), inherited.into_iter());

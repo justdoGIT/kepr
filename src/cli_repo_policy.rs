@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-pub const DEFAULT_POLICY_YAML: &str = include_str!("../plugins/privacy-policy.yaml");
+pub const DEFAULT_POLICY_YAML: &str = include_str!("../archive/privacy-policy.yaml");
 
 const STRICT_MARKERS: &[&str] = &[
     ".kepr-strict",

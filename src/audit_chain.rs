@@ -90,25 +90,36 @@ pub(crate) struct CanonicalEvent<'a> {
 /// startup.
 #[derive(Debug)]
 pub struct AuditChain {
-    path: PathBuf,
-    state: Mutex<ChainState>,
+    pub path: PathBuf,
+    pub state: Mutex<ChainState>,
 }
 
-#[derive(Debug)]
-struct ChainState {
+/// In-memory chain state. Exported for recovery reconstruction.
+#[derive(Debug, Clone)]
+pub struct ChainState {
     /// Hex-encoded hash of the most recent committed entry. Set to
     /// `ZERO_HASH` for an empty chain. Updated under the Mutex on
     /// every successful `append`.
-    last_hash: String,
+    pub last_hash: String,
     /// Next sequence number to issue. Starts at 1 for an empty
     /// chain; advances by 1 per `append`. Persisted implicitly
     /// (every entry carries its `seq`); reloaded on `open`.
-    next_seq: u64,
+    pub next_seq: u64,
 }
 
-pub use crate::audit_verify::VerifyReport;
-
 impl AuditChain {
+    /// Construct a chain from recovered state (for audit recovery).
+    pub fn from_recovered_state(
+        path: PathBuf,
+        last_hash: String,
+        next_seq: u64,
+    ) -> Self {
+        Self {
+            path,
+            state: Mutex::new(ChainState { last_hash, next_seq }),
+        }
+    }
+
     /// Open the chain at `path`. If the file exists, walks it to
     /// recover the in-memory head + next-seq state. If the file
     /// is absent, starts with the genesis state. A malformed or
