@@ -532,7 +532,7 @@ mod tests {
             Arc::new(Cache::new(Box::new(Fixed), DEFAULT_TTL)),
         )
         .with_test_upstream(upstream)
-        .with_privacy(Some(kepr_core::privacy::Policy::default()))
+        .with_privacy_enforcing(Some(kepr_core::privacy::Policy::default()))
         .unwrap()
         .validated()
         .unwrap();

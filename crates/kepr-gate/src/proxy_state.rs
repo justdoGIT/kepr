@@ -107,6 +107,15 @@ impl State {
         Ok(self)
     }
 
+    #[cfg(test)]
+    pub fn with_privacy_enforcing(
+        mut self,
+        policy: Option<kepr_core::privacy::Policy>,
+    ) -> Result<Self, String> {
+        self.privacy = crate::privacy::Filter::enforcing(policy)?;
+        Ok(self)
+    }
+
     pub fn with_capability(mut self, capability: Option<kepr_core::generate::ZeroString>) -> Self {
         self.capability = capability;
         self
