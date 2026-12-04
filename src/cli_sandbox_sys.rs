@@ -144,7 +144,7 @@ pub fn setup_mounts(hide: &[CString]) -> Result<(), String> {
     make_mounts_private()?;
     let flags = libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC | libc::MS_RDONLY;
     for dir in hide {
-        let path = std::path::Path::new(std::os::unix::ffi::OsStrExt::from_bytes(dir.as_bytes()));
+        let path = std::path::Path::new::<std::ffi::OsStr>(std::os::unix::ffi::OsStrExt::from_bytes(dir.as_bytes()));
         if !path.exists() {
             continue;
         }
@@ -164,7 +164,7 @@ pub fn setup_mounts(hide: &[CString]) -> Result<(), String> {
 /// it is refused (T13.28: the session bus). A file that has gone is skipped.
 pub fn mask_files(files: &[CString]) -> Result<(), String> {
     for f in files {
-        let path = std::path::Path::new(std::os::unix::ffi::OsStrExt::from_bytes(f.as_bytes()));
+        let path = std::path::Path::new::<std::ffi::OsStr>(std::os::unix::ffi::OsStrExt::from_bytes(f.as_bytes()));
         if !path.exists() {
             continue;
         }
