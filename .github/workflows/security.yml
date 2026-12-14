@@ -4,7 +4,7 @@ on:
   push:
     branches: [main]
   # Pull requests run these checks only when they can change the result: the
-  # dependency manifests, the deny policy, the docs lockfile or this workflow.
+  # dependency manifests, the deny policy, the docs lockfile or any workflow.
   # Pushes to main and the weekly schedule scan everything, so a new advisory
   # is still caught within a week.
   pull_request:
@@ -19,7 +19,7 @@ on:
       - "deny.toml"
       - "docs/package.json"
       - "docs/package-lock.json"
-      - ".github/workflows/security.yml"
+      - ".github/workflows/**"
   schedule:
     # Monday 06:00 UTC weekly scan
     - cron: "0 6 * * 1"
