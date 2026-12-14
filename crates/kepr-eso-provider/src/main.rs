@@ -41,6 +41,12 @@ fn validate_listener(
     Ok(())
 }
 
+// Keep the lock only while receiving. If it is poisoned, all workers retire
+// and the listener observes a disconnected channel on its next dispatch.
+fn next_connection(queue: &Mutex<mpsc::Receiver<TcpStream>>) -> Option<TcpStream> {
+    queue.lock().ok()?.recv().ok()
+}
+
 fn main() {
     let listen = env::var("KEPR_ESO_LISTEN").unwrap_or_else(|_| "127.0.0.1:8080".into());
     let auth_token = Arc::new(
@@ -71,14 +77,13 @@ fn main() {
     for _ in 0..WORKERS {
         let rx = Arc::clone(&rx);
         let token = Arc::clone(&auth_token);
-        thread::spawn(move || loop {
-            let stream = rx.lock().expect("worker queue poisoned").recv();
-            let Ok(stream) = stream else {
-                break;
-            };
-            server::handle_connection(stream, token.as_deref());
+        thread::spawn(move || {
+            while let Some(stream) = next_connection(&rx) {
+                server::handle_connection(stream, token.as_deref());
+            }
         });
     }
+    drop(rx); // Only workers should keep the queue connected.
     eprintln!("kepr-eso-provider: listening on {address} with {WORKERS} workers");
     for stream in listener.incoming() {
         match stream {
@@ -92,7 +97,7 @@ fn main() {
                 }
                 Err(mpsc::TrySendError::Disconnected(_)) => {
                     eprintln!("kepr-eso-provider: worker queue closed");
-                    break;
+                    std::process::exit(1);
                 }
             },
             Err(e) => {
@@ -106,6 +111,28 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn poisoned_queue_closes_without_serving_pending_requests() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let queue = Mutex::new(rx);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        tx.try_send(listener.accept().unwrap().0).unwrap();
+        let interrupted = std::panic::catch_unwind(|| {
+            let _guard = queue.lock().unwrap();
+            panic!("interrupted receiver");
+        });
+        assert!(interrupted.is_err());
+        assert!(next_connection(&queue).is_none());
+        let pending = queue.into_inner().unwrap_err().into_inner();
+        let stream = pending.try_recv().unwrap();
+        drop(pending);
+        assert!(matches!(
+            tx.try_send(stream),
+            Err(mpsc::TrySendError::Disconnected(_))
+        ));
+    }
 
     #[test]
     fn unauthenticated_listener_requires_actual_loopback_and_opt_in() {

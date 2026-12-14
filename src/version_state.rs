@@ -30,7 +30,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 use crate::atomic_file::WriteError;
 
@@ -44,6 +44,20 @@ struct StateFile {
     // Retry an unconfirmed image epoch even when re-opening that same epoch.
     #[serde(skip)]
     dirty: bool,
+}
+
+impl StateFile {
+    fn set_counter(&mut self, name: &str, value: Option<u64>) {
+        let Some(value) = value else {
+            self.counters.remove(name);
+            return;
+        };
+        if let Some(counter) = self.counters.get_mut(name) {
+            *counter = value;
+        } else {
+            self.counters.insert(name.to_owned(), value);
+        }
+    }
 }
 
 /// Daemon-wide rollback-protection state. One instance lives for the
@@ -73,6 +87,12 @@ impl VersionState {
         })
     }
 
+    // An interrupted writer may have published only part of a reservation.
+    // Only a fresh load may trust the counters again.
+    fn lock(&self) -> Result<MutexGuard<'_, StateFile>, &'static str> {
+        self.state.lock().map_err(|_| "version state poisoned")
+    }
+
     /// Reserve the counter durably *before* publishing ciphertext. Hold the
     /// mutex through both operations so another snapshot cannot race them.
     /// Only a known pre-rename failure permits undoing the reservation. A
@@ -81,18 +101,18 @@ impl VersionState {
     where
         F: FnOnce(u64) -> Result<(), WriteError>,
     {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.lock()?;
         let prev = state.counters.get(cred_name).copied();
         let next = prev
             .unwrap_or(0)
             .checked_add(1)
             .ok_or("counter exhausted")?;
-        state.counters.insert(cred_name.to_owned(), next);
+        state.set_counter(cred_name, Some(next));
         if let Err(e) = self.persist(&mut state) {
             // A renamed reservation can already be observed on disk. Never
             // lower it with a subsequent write to a different credential.
             if matches!(e, WriteError::BeforeRename(_)) {
-                restore(&mut state, cred_name, prev);
+                state.set_counter(cred_name, prev);
             }
             return Err(e.into());
         }
@@ -100,10 +120,10 @@ impl VersionState {
             Ok(()) => Ok(next),
             Err(WriteError::AfterRename(e)) => Err(e),
             Err(WriteError::BeforeRename(e)) => {
-                restore(&mut state, cred_name, prev);
+                state.set_counter(cred_name, prev);
                 if let Err(revert) = self.persist(&mut state) {
                     // Keep the stricter floor in memory and in future snapshots.
-                    state.counters.insert(cred_name.to_owned(), next);
+                    state.set_counter(cred_name, Some(next));
                     return Err(format!(
                         "{e} (state revert failed: {})",
                         String::from(revert)
@@ -126,7 +146,7 @@ impl VersionState {
     /// but the moment it is overwritten via `set` it becomes a v2
     /// file with counter=1 and rollback protection takes effect.
     pub fn verify(&self, cred_name: &str, file_counter: u64) -> Result<(), String> {
-        let state = self.state.lock().unwrap();
+        let state = self.lock()?;
         let recorded = state.counters.get(cred_name).copied().unwrap_or(0);
         if file_counter < recorded {
             Err(format!(
@@ -159,11 +179,11 @@ impl VersionState {
     /// lowers it). The vault image records its epoch here (daemon_vault),
     /// so an older copy of the image is refused like an older cred file.
     pub fn raise(&self, name: &str, value: u64) -> Result<(), String> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.lock()?;
         if value > state.counters.get(name).copied().unwrap_or(0) {
             // The image has already committed. Never forget its epoch even
             // when the state file is temporarily unavailable.
-            state.counters.insert(name.to_owned(), value);
+            state.set_counter(name, Some(value));
         } else if !state.dirty {
             return Ok(());
         }
@@ -184,14 +204,6 @@ impl VersionState {
     }
 }
 
-fn restore(state: &mut StateFile, name: &str, previous: Option<u64>) {
-    if let Some(value) = previous {
-        *state.counters.get_mut(name).expect("reserved counter") = value;
-    } else {
-        state.counters.remove(name);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -209,6 +221,25 @@ mod tests {
     /// file IO.
     fn ok_io<T>(_: T) -> Result<(), WriteError> {
         Ok(())
+    }
+
+    #[test]
+    fn interrupted_publication_refuses_access_until_reload() {
+        let (s, _dir) = fresh_state();
+        s.with_next("FOO", ok_io).unwrap();
+        let interrupted = std::panic::catch_unwind(|| {
+            let _ = s.with_next("FOO", |_| panic!("interrupted after reservation"));
+        });
+        assert!(interrupted.is_err());
+        assert!(s.verify("FOO", 2).is_err());
+        assert!(s.with_next("FOO", |_| panic!("must not publish")).is_err());
+        assert!(s.tombstone("FOO").is_err());
+        assert!(s.raise("IMAGE", 7).is_err());
+
+        let reopened = VersionState::load(s.path.clone()).unwrap();
+        assert!(reopened.verify("FOO", 1).is_err());
+        reopened.verify("FOO", 2).unwrap();
+        assert_eq!(reopened.with_next("FOO", ok_io).unwrap(), 3);
     }
 
     #[test]
