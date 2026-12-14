@@ -9,6 +9,7 @@ use kepr_core::providers::PROVIDERS;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
+#[allow(dead_code)]
 const BLOCKED_RELAY_DOMAINS: &[&str] = &[
     "openrouter.ai",
     "agentrouter.",
@@ -122,6 +123,7 @@ pub fn filter_routes(routes: Vec<GateRoute>) -> Result<Vec<GateRoute>, String> {
     filter_routes_for_dir(&cwd, routes, &policy)
 }
 
+#[allow(dead_code)]
 fn extract_str<'a>(v: &'a Value, path: &[&str]) -> Option<&'a str> {
     let mut cur = v;
     for k in path {
@@ -130,6 +132,7 @@ fn extract_str<'a>(v: &'a Value, path: &[&str]) -> Option<&'a str> {
     cur.as_str().map(str::trim).filter(|s| !s.is_empty())
 }
 
+#[allow(dead_code)]
 pub fn check_hook_in(
     event: &str,
     input: &Value,
@@ -211,6 +214,7 @@ pub fn check_hook_in(
     Ok(None)
 }
 
+#[allow(dead_code)]
 pub fn check_hook(event: &str, input: &Value) -> Result<Option<String>, String> {
     let cwd = std::env::current_dir().map_err(|e| format!("current_dir failed: {e}"))?;
     let policy = load_policy()?;

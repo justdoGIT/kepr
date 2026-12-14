@@ -30,7 +30,7 @@ fn redirected_cache_masks_both_names_without_read_permission() {
 fn unsafe_overrides_and_uninspectable_caches_fail_closed() {
     let dir = tempfile::tempdir().unwrap();
     for invalid in ["relative", "/tmp/../escape", "/tmp/nul\0path", ""] {
-        assert!(files(&vec![("CODEX_HOME".into(), invalid.into())]).is_err());
+        assert!(files(&[("CODEX_HOME".into(), invalid.into())]).is_err());
     }
     let name = dir.path().join(".codex/auth.json");
     std::fs::create_dir_all(name.parent().unwrap()).unwrap();

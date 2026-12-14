@@ -102,6 +102,7 @@ fn skill_body() -> &'static str {
 }
 
 /// Cursor's project rule: always applied, kepr's guidance as the body.
+#[allow(dead_code)]
 fn cursor_rule() -> String {
     format!(
         "alwaysApply: true\n---\ndescription: kepr agent guidance\n{}\n",
@@ -112,6 +113,7 @@ fn cursor_rule() -> String {
 /// Fail if `path`, or any directory between `root` and it, is a symlink: a
 /// repository can plant `.github/copilot-instructions.md -> ~/.bashrc`, and
 /// writing guidance through it would overwrite a file outside the project.
+#[allow(dead_code)]
 pub fn refuse_links(root: &Path, path: &Path) -> Result<(), String> {
     let mut current = path;
     while current != root {

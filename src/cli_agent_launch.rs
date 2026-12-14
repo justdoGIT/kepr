@@ -275,6 +275,7 @@ pub(super) fn cache_sandbox(
 /// A protected workspace may run an explicitly supplied command even when no
 /// usable model route exists. It receives no gate, credentials, or proxy; the
 /// workspace sandbox remains the only execution surface.
+#[allow(dead_code)]
 pub(super) fn run_workspace_command(
     private: crate::cli_workspace::launch::PreparedLaunch,
     adapter: &Adapter,

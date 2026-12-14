@@ -41,9 +41,8 @@ fn bundled(id: &str) -> bool {
 fn gate_line(line: &str) -> Option<(u16, &str)> {
     let rest = value_of(line, "baseUrl")?.strip_prefix("http://127.0.0.1:")?;
     let (port, tail) = rest.split_once('/')?;
-    if kepr_core::providers::lookup(tail.split('/').next()?).is_none() {
-        return None;
-    }
+    let provider = tail.split('/').next()?;
+    kepr_core::providers::lookup(provider)?;
     Some((port.parse().ok()?, tail))
 }
 

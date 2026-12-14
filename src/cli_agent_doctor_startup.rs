@@ -113,10 +113,10 @@ fn run(command: &mut Command, provider: &str, timeout: Duration) -> Result<(), S
     let ready = read_ready(stdout, deadline)?;
     if ready.privacy.is_some()
         || ready.placeholders.len() != 1
-        || !ready
+        || ready
             .placeholders
             .get(provider)
-            .is_some_and(|p| !p.is_empty())
+            .is_none_or(|p| p.is_empty())
         || ready.error.is_some()
     {
         return Err("kepr-gate did not confirm the diagnostic route".into());

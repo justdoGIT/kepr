@@ -74,9 +74,9 @@ fn agent_files(
     mixed.push((base.join("agent.db"), "omp"));
 }
 
-fn candidates(
-    env: &[(String, String)],
-) -> Result<Vec<(PathBuf, bool, Option<&'static str>)>, String> {
+type Candidate = (PathBuf, bool, Option<&'static str>);
+
+fn candidates(env: &[(String, String)]) -> Result<Vec<Candidate>, String> {
     // PI_CONFIG_DIR and OPENCODE_DB are documented relative-name controls;
     // profiles are names, not filesystem roots. Validate them after joining.
     for key in PATH_ENV.iter().filter(|key| {

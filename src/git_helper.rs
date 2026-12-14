@@ -86,7 +86,8 @@ fn parse_git_input(reader: impl BufRead) -> Result<Input, &'static str> {
             "password" if input.password.is_none() => input.password = Some(value.into()),
             "password" => return Err("duplicate password"),
             "host" | "protocol" | "username" => {
-                if input.fields.insert(key.into(), value.into()).is_some() {
+                let duplicate = input.fields.insert(key.into(), value.into()).is_some();
+                if duplicate {
                     return Err("duplicate field");
                 }
             }
