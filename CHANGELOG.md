@@ -4,6 +4,17 @@ All notable changes to this project are documented here.
 This project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [unreleased]
+- Replace the embedded harness plugins with configuration edits: `kepr agent
+  install omp` now requires a fixed gate port and rewrites only OMP's bundled
+  provider ids in `models.yml` (gate URL plus a placeholder variable name),
+  while an ordinary run reuses that port and a private workspace stages its
+  own file.
+- Remove the embedded OMP and Grok Build plugins; harness integrations are
+  configuration-only, and the guidance written for Claude Code and Codex is
+  unchanged.
+- Make `kepr agent doctor` report an OMP `models.yml` that does not route
+  through the gate, and refuse an ordinary OMP launch before starting a gate
+  when the configured port is missing or differs.
 - Check installed agent gate startup with a bounded readiness probe and
   deterministic diagnostics, without retrieving vault credentials.
 - Inspect Google generation and SSE requests, scrub structured tool data,

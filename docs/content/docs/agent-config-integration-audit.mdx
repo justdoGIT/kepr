@@ -1,0 +1,88 @@
+---
+title: "Config-Based Harness Integration: Audit"
+description: "Review of the harness integrations that replaced the embedded plugins: what they protect, the OMP provider-routing gap fixed on 2026-12-14, and what remains outside the boundary."
+---
+
+# Config-Based Harness Integration: Audit
+
+**Question.** Kepr removed its embedded harness plugins. Do the configuration
+edits written by `kepr agent install` still secure an agent session, or did the
+removal trade a working boundary for a smaller one?
+
+**Verdict.** The primary claim still holds: a session launched with
+`kepr agent run` never receives a real model-provider key, because the harness
+is pointed at the gate and its configuration names placeholder variables. The
+boundary is narrower than with the plugins: there is no harness-local code to
+inspect conversation text or intercept a local tool call. During the review,
+OMP's configuration path was also functionally broken — a generated
+`models.yml` named a different port on every session — and is fixed in this
+release.
+
+**Scope and method.** Source read: `src/cli_agent_install.rs`,
+`src/cli_agent_omp_config.rs`, `src/cli_agent_omp.rs`,
+`src/cli_agent_run_env.rs`, `src/cli_agent_run.rs`,
+`src/cli_workspace/runtime_config.rs`, `src/cli_agent_doctor.rs`,
+`crates/kepr-gate/src/{rewrite,proxy,egress}.rs`, and the OMP provider table in
+`crates/kepr-core/src/providers.rs`. Empirical check: OMP was run against a
+loopback listener with a generated `models.yml`; the receiver observed the
+provider request and the placeholder `Authorization` header, and an invented
+provider id was not selectable in OMP. The release build was then exercised
+against a temporary agent directory: `kepr agent install omp --port 18111`
+wrote all twelve bundled routes and a second run left the file byte-identical;
+`--port 19000` moved every URL and left no old port; a legacy fixed-port
+`kepr-anthropic` block was replaced. The refusal for a missing or mismatched
+port is covered by a unit test instead, because the check needs a sealed
+credential before it reaches the port comparison. No live provider credential
+was used, and provider/model availability is not tested.
+
+## What the configuration edits protect
+
+- **The real key never enters the session.** `models.yml` (OMP) and
+  `config.toml` / `opencode.json` carry a gate URL and the *name* of a
+  `KEPR_PH_*` environment variable. The value in the environment is a session
+  placeholder. Kepr does not write the credential into the harness config, and
+  `kepr get` refuses the sealed entry.
+- **Placeholders only work toward the bound host.** The gate checks the
+  placeholder's route, then replaces the header (`rewrite.rs`); the value is
+  released by the daemon only for the session's bound destination.
+- **Unbound providers fail closed.** A configured provider whose credential
+  is missing or bound to another host is unavailable; there is no fallback to
+  a plaintext key or direct network access.
+- **Metadata remains auditable.** The gate journals request metadata for
+  `kepr agent logs`, and per-session limits still apply.
+- **Host config is not copied into a private workspace.** A private launch
+  stages a generated `models.yml` for its own ephemeral gate, so a host edit
+  (or a host key) does not follow the session, and a host edit cannot be
+  mistaken for proof that the private session used it.
+
+## Findings
+
+| # | Finding | Evidence | Status |
+| --- | --- | --- | --- |
+| 1 | OMP cannot select a provider absent from its catalog; a custom `kepr` provider id is ignored. | OMP run with a custom provider entry; provider not selectable. | Oversight resolved by overriding OMP's own bundled provider ids instead. |
+| 2 | The installed `models.yml` named the dynamic session port, but a later `kepr agent run omp` chose a new random port, so the file never matched the running gate. | Source read of the old install path plus a run against a fresh gate port. | **Fixed:** `install omp` requires `--port N`; an ordinary run reuses the port recorded in `models.yml` and refuses to start a gate when the file is missing or names a different port. |
+| 3 | A private workspace generates its own `models.yml`, so no fixed port is needed there. | `runtime_config::stage` + `cli_agent_run_env::assemble`. | Correct as designed. |
+| 4 | The generated URL must include each provider's catalog path (`/v1`, `/v1beta`, `/api/v1`, `/compat`, …), not just the provider name. | `OMP_PROVIDERS` and gate route matching. | Encoded in the config writer; covered by tests. |
+| 5 | The former OMP/Grok plugins inspected conversation text and tool calls; the config edits do not. The gate still inspects provider HTTP bodies but cannot see local tool execution. | Plugin removal; `dlp.rs` operates on requests, not the harness. | Documented as a narrower boundary, not silently claimed as equivalent. |
+| 6 | The installer rewrites only OMP's bundled ids and kepr-owned `baseUrl`/`apiKey` lines, keeps other entries and comments, and backs up in 0600 files. | `cli_agent_omp_config.rs`, `cli_agent_install.rs`; tests. | Verified statically and by unit tests. |
+| 7 | `kepr agent doctor` reports a `models.yml` that does not route through the gate and names the install command that fixes it. | `cli_agent_doctor.rs`; tests. | Verified by unit tests. |
+
+## Residual risk
+
+- **Local tool calls are outside the gate.** A harness that can read a key the
+  user exported itself (for example an inherited environment variable that
+  does not look like a key) can still put it in a request; the gate refuses
+  bodies containing stored credentials and key-shaped text, but only for
+  traffic it inspects.
+- **The fixed port is a shared resource.** Two ordinary OMP sessions that use
+  the same installed port conflict; use a private workspace or `--port` for a
+  second session. Installation cannot verify that the port stays free.
+- **Only bundled providers are routed.** A provider OMP does not bundle can
+  still be reached through the egress proxy with an explicit route, but it is
+  not selectable as an OMP provider.
+- **Provider behavior is not certified.** Route and path correctness follows
+  the harness/provider configuration as of 2026-12; live upstream changes are
+  out of scope.
+
+**Qualification.** This is a source review with a bounded empirical check, not
+a release certification or a live-provider/model availability test.

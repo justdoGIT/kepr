@@ -1,5 +1,5 @@
 use super::*;
-use crate::cli_agent_install::{upsert_grok, upsert_omp};
+use crate::cli_agent_install::upsert_grok;
 
 fn is_ok(c: &Check) -> bool {
     matches!(c, Check::Ok(_))
@@ -10,35 +10,51 @@ fn is_problem(c: &Check) -> bool {
 
 #[test]
 fn configs_route_through_the_gate_or_not() {
-    for upsert in [upsert_omp as fn(&str, Option<u16>) -> String, upsert_grok] {
-        let dynamic = upsert("", None);
-        assert!(is_ok(&check_config(Some(&dynamic), None, upsert)));
-        assert!(is_problem(&check_config(
-            Some(&dynamic),
-            Some(9000),
-            upsert
-        )));
-        let fixed = upsert("", Some(7879));
-        assert!(is_ok(&check_config(Some(&fixed), Some(7879), upsert)));
-        assert!(is_problem(&check_config(Some(&fixed), None, upsert)));
-        assert!(matches!(
-            check_config(None, None, upsert),
-            Check::NotInstalled
-        ));
-    }
+    let installed =
+        crate::cli_agent_omp_config::apply("", &crate::cli_agent_omp_config::all_entries(7879));
+    assert!(is_ok(&check_config(Some(&installed), Some(7879), omp_edit)));
+    assert!(is_ok(&check_config(Some(&installed), None, omp_edit)));
+    assert!(is_problem(&check_config(
+        Some(&installed),
+        Some(9000),
+        omp_edit
+    )));
+    assert!(is_problem(&check_config(
+        Some("providers: {}\n"),
+        None,
+        omp_edit
+    )));
+    assert!(matches!(
+        check_config(None, None, omp_edit),
+        Check::NotInstalled
+    ));
+
+    let fixed = upsert_grok("", Some(7879));
+    assert!(is_ok(&check_config(Some(&fixed), Some(7879), grok_edit)));
+    let dynamic = upsert_grok("", None);
+    assert!(is_ok(&check_config(Some(&dynamic), None, grok_edit)));
+    assert!(is_problem(&check_config(
+        Some(&dynamic),
+        Some(9000),
+        grok_edit
+    )));
+    assert!(matches!(
+        check_config(None, None, grok_edit),
+        Check::NotInstalled
+    ));
 }
 
 #[test]
-fn dynamic_omp_configuration_preserves_user_provider_routes() {
-    assert!(is_ok(&check_config(
+fn an_omp_file_without_a_route_is_a_problem_until_installed() {
+    assert!(is_problem(&check_config(
         Some("providers: {}\n"),
         None,
-        upsert_omp
+        omp_edit
     )));
     assert!(is_problem(&check_config(
         Some("other = 1\n"),
         None,
-        upsert_grok
+        grok_edit
     )));
 }
 
@@ -70,22 +86,21 @@ fn healthy_harness_and_one_json_entry_each() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path();
     let omp = home.join(".config/omp/agent/models.yml");
-    crate::cli_agent_install::apply(&omp, |t| upsert_omp(t, None)).unwrap();
+    crate::cli_agent_install::apply(&omp, |t| {
+        crate::cli_agent_omp_config::apply(t, &crate::cli_agent_omp_config::all_entries(7878))
+    })
+    .unwrap();
     let grok = home.join(".grok/config.toml");
-    crate::cli_agent_install::apply(&grok, |t| upsert_grok(t, None)).unwrap();
-    let r = reports_at(home, None, None, None, &|_| Ok(()));
+    crate::cli_agent_install::apply(&grok, |t| upsert_grok(t, Some(7878))).unwrap();
+    let r = reports_at(home, Some(7878), None, None, &|_| Ok(()));
     let res = results(&r);
     assert_eq!(res.len(), 2);
     assert_eq!(res["omp"], "ok");
     assert_eq!(res["grok"], "ok");
     assert!(r.iter().all(|r| r.problems().is_empty()));
-    let none = reports_at(
-        &home.join("nobody"),
-        None,
-        None,
-        None,
-        &|_| panic!("uninstalled harness must not start a gate"),
-    );
+    let none = reports_at(&home.join("nobody"), None, None, None, &|_| {
+        panic!("uninstalled harness must not start a gate")
+    });
     let res = results(&none);
     assert_eq!(
         (res["omp"].as_str(), res["grok"].as_str()),

@@ -15,8 +15,9 @@ receiving its plaintext value:
 - the daemon releases the credential only to the gate for an authorized
   binding, and the gate injects it toward that destination over TLS.
 
-This protects sessions launched with `kepr agent run`; installing a plugin
-alone does not protect an existing shell, all applications, or the device.
+This protects sessions launched with `kepr agent run`; installing a harness
+config (`kepr agent install …`) alone does not protect an existing shell, all
+applications, or the device.
 If a session was started normally, relaunch it with `kepr agent run <harness>`.
 
 ## Quick start
@@ -61,7 +62,7 @@ printing or exporting any value:
 
 ```bash
 kepr agent add-cloudflare
-kepr agent install omp
+kepr agent install omp --port 8787
 kepr agent run omp
 ```
 
@@ -72,10 +73,11 @@ left unchanged. Missing, malformed, expired, or incompatible protected
 entries are refused without a partial conversion; the command never returns
 their values. Existing policies are preserved or conversion fails closed.
 
-The OMP plugin directs Cloudflare requests to the session gate. OMP sees
-only `KEPR_PH_CLOUDFLARE`; the gate supplies the account/gateway URL and the
-`cf-aig-authorization` header. Do not export the real API token, bind it to
-OpenAI, or use `!kepr get` as the protected session's credential source.
+OMP's `cloudflare-ai-gateway` provider entry directs those requests to the
+session gate. OMP sees only `KEPR_PH_CLOUDFLARE`; the gate supplies the
+account/gateway URL and the `cf-aig-authorization` header. Do not export the
+real API token, bind it to OpenAI, or use `!kepr get` as the protected
+session's credential source.
 Normal use does not need Cloudflare account/gateway environment variables.
 Cloudflare token permissions, configured gateway provider credentials, and
 upstream model availability still apply.
@@ -131,7 +133,7 @@ such as `curl -H "Authorization: Bearer …"`, are left to `kepr scan
 | grok-cli | `kepr agent run grok-cli` | `XAI_API_KEY` |
 | Aider (OpenAI path) | `kepr agent run aider` | `OPENAI_API_KEY` |
 | Gemini CLI | `kepr agent run gemini` | `GEMINI_API_KEY` |
-| oh-my-pi | `kepr agent install omp` once, then `kepr agent run omp` | Sealed credentials bound to supported model-provider hosts |
+| oh-my-pi | `kepr agent install omp --port N` once, then `kepr agent run omp` | Sealed credentials bound to supported model-provider hosts |
 | Grok Build | `kepr agent install grok` once, then `kepr agent run grok` | `XAI_API_KEY` |
 | opencode (Anthropic) | `kepr agent install opencode` once, then `kepr agent run opencode` | `ANTHROPIC_API_KEY` |
 
@@ -175,12 +177,14 @@ those checks still require an integration supported by that harness.
 
 ### Built-in harness configuration
 
-`kepr agent install omp|grok|opencode` updates the harness integration,
-backing up changed existing config files before writing. Default gate ports
-are **dynamic per session**; do not hard-code port 7878. OMP's plugin uses
-`KEPR_GATE_URL`; Grok Build receives its session base URL; opencode uses
-`{env:KEPR_GATE_URL}/anthropic/v1` and `{env:KEPR_PH_ANTHROPIC}`. An explicit
-`--port N` is an opt-in fixed-port configuration, not the default.
+`kepr agent install omp|grok|opencode` points the harness's own config at a
+gate, backing up a changed file as `<file>.kepr-backup-<timestamp>`. OMP
+needs a fixed port because it reads its providers from the agent directory
+before the session environment exists: `kepr agent install omp --port 8787`.
+An ordinary `kepr agent run omp` then reuses the port recorded there unless
+`--port` names another; a missing file or a different recorded port fails the
+launch with the install command. `grok` and `opencode` accept `--port N`
+too; without it they follow the session's dynamic `KEPR_GATE_URL`.
 
 Host configuration paths are:
 
@@ -189,13 +193,22 @@ Host configuration paths are:
 - Grok Build: `~/.grok/config.toml`;
 - opencode: `${XDG_CONFIG_HOME:-~/.config}/opencode/opencode.json`.
 
+The OMP edit rewrites only OMP's own bundled provider ids (`anthropic`,
+`openai`, `google`, `xai`, `groq`, `openrouter`, `fireworks`, `moonshot`,
+`venice`, `deepseek`, `mistral`, `cloudflare-ai-gateway`): each `baseUrl`
+points at `http://127.0.0.1:<port>/<provider>…` and each `apiKey` names that
+session's `KEPR_PH_*` variable. Other `providers:` entries, models, and
+comments are kept; previous values are in the backup. OMP cannot select a
+provider that has no model catalog, so inventing a custom provider id is not
+a substitute.
+
 Protected workspace launches use a generated private home rather than
-copying host authentication, history, or configuration. OMP gets an embedded
-kepr extension and an empty generated `models.yml`; do not assume custom
-host model definitions or other installed plugins are copied into it.
-In configurations the OMP extension does load, API-key references are matched
-to sealed credentials by name and exact HTTPS host. Missing bindings make
-that provider unavailable, not a fallback to `kepr get` or direct networking.
+copying host authentication, history, or configuration. OMP receives a
+`models.yml` generated for that session, so its host file (installed or
+hand-written) is not read and no fixed port is needed. In both forms, API-key
+references are matched to sealed credentials by provider and exact HTTPS
+host. Missing bindings make that provider unavailable, not a fallback to
+`kepr get` or direct networking.
 
 The reviewed OpenAI-compatible OMP defaults include Fireworks
 (`https://api.fireworks.ai/inference/v1`), Moonshot CN
@@ -275,36 +288,29 @@ alone. It is the same text as Grok Build's skill: keys are placeholders,
 never put one in a file, command or commit, use `kepr mcp`'s `call_api`,
 and run `kepr leaked NAME` when a real key shows up.
 
-### Plugins for omp and Grok Build
+### Limits of a configuration-only integration
 
-`kepr agent install omp|grok` installs a plugin that makes the harness
-itself keep secrets out of the conversation. Both plugins ask
-`kepr hook` for their decisions, so the rules are the same in each.
+Kepr no longer ships or installs harness plugins. `kepr agent install` writes
+configuration (and, for Claude Code and Codex, kepr's guidance for the model)
+so a harness's provider traffic reaches the gate; it does not run code inside
+the harness. Concretely:
 
-| What it does | omp | Grok Build |
-| --- | --- | --- |
-| Sends supported, bound provider calls through the session gate with placeholders | yes (credential-name and exact-host matching) | via session base URL |
-| Refuses tool calls that would print a stored value (`kepr get`, `env`, `exec`, `totp`, `inject`, `copy`, `record`, `recovery-kit`, `share`, `sync-push`) | yes | yes |
-| Refuses tool calls that contain a real key (a command, or file content) | yes | yes |
-| Refuses a prompt with a pasted key, before it reaches the model | interactive sessions | yes |
-| Removes keys from user messages before every model request | yes (covers `omp -p` and RPC) | – |
-| Tells the model that its keys are placeholders | system prompt | a `kepr` skill |
-| `kepr mcp` as an MCP server | – | yes |
-| Status command | `/kepr` | – |
+- a provider without a sealed credential and a reviewed route is unavailable
+  rather than falling back to a real key;
+- the gate still refuses inspected request bodies that contain stored
+  credentials or key-shaped text, and journals request metadata for
+  `kepr agent logs`;
+- there is no harness-local hook for omp or Grok Build: conversation text and
+  local tool calls are inspected only where their traffic reaches the gate.
+  The private workspace, sandbox, and provider routing are the boundaries; a
+  harness that reads a key the user exported itself is outside kepr's control.
 
-- **Where they go:** the OMP extension is installed under
-  `$PI_CODING_AGENT_DIR/extensions/kepr/`, otherwise
-  `${XDG_CONFIG_HOME:-~/.config}/omp/agent/extensions/kepr/`. The Grok Build
-  plugin's source goes into `~/.local/share/kepr/plugins/grok/kepr/`, and kepr
-  registers it with `grok plugin install … --trust`, or updates it after an
-  upgrade. If `grok` is absent from `PATH`, kepr prints the registration command.
-- **Protection boundary:** hooks help guard conversation/tool traffic, but
-  they are not a replacement for the gate and required isolation. Protected
-  launches generate a private home; host-installed Grok Build plugins are
-  not copied there. Do not treat a successful host plugin install as proof
-  that hooks are active inside that private home.
-- **Qualification:** these integration paths describe source behavior, not
-  a current release certification or live-provider/model availability test.
+Protected launches generate a private home; host-installed configuration,
+plugins, history, and authentication are not copied. Do not treat a host
+config edit as proof that a private session used it.
+
+**Qualification:** these integration paths describe source behavior, not a
+current release certification or live-provider/model availability test.
 
 Pass your own command line after `--`:
 

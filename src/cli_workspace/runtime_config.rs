@@ -79,6 +79,7 @@ pub(super) fn stage(
     harness: &str,
     port: u16,
     ca: Option<&str>,
+    models: Option<&str>,
     env: &mut Vec<(String, String)>,
 ) -> Result<(), &'static str> {
     let name = format!("launch-{}", io::random_id()?);
@@ -117,7 +118,11 @@ pub(super) fn stage(
                 0o600,
             )?;
         } else {
-            agent.write_named("models.yml", b"providers: {}\n", 0o600)?;
+            agent.write_named(
+                "models.yml",
+                models.unwrap_or("providers: {}\n").as_bytes(),
+                0o600,
+            )?;
         }
     } else if harness == "codex" {
         home.new_child("codex")?.write_named(
