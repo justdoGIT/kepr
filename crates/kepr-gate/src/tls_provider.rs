@@ -15,6 +15,9 @@ use rustls::crypto::CryptoProvider;
 
 #[cfg(not(any(feature = "fips", feature = "pq")))]
 pub fn provider() -> CryptoProvider {
+    // rustls deprecated ring's provider for lacking post-quantum groups;
+    // it remains the non-FIPS default, and `pq` selects aws-lc-rs above.
+    #[allow(deprecated)]
     rustls::crypto::ring::default_provider()
 }
 
@@ -63,11 +66,14 @@ mod tests {
     #[cfg(not(any(feature = "fips", feature = "pq")))]
     #[test]
     fn the_default_build_has_no_hybrid_group() {
-        assert!(provider()
-            .kx_groups
+        let groups = provider().kx_groups;
+        assert!(groups
             .iter()
             .all(|g| g.name() != rustls::NamedGroup::X25519MLKEM768));
-        assert_eq!(first_group(), "X25519");
+        // rustls picks the default priority order; it is not ours to pin.
+        assert!(groups
+            .iter()
+            .any(|g| g.name() == rustls::NamedGroup::X25519));
     }
 
     #[cfg(any(feature = "fips", feature = "pq"))]
