@@ -7,8 +7,12 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
+#[path = "cli_sandbox_display_mount.rs"]
+mod display_mount;
 #[path = "cli_sandbox_xauthority.rs"]
 mod xauthority;
+
+use display_mount::{mount, tmpfs};
 
 const ERROR: &str = "display access refused: invalid, inaccessible or changed display endpoint";
 const VARIABLES: &[&str] = &[
@@ -315,44 +319,6 @@ impl Drop for Display {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir(&self.runtime);
     }
-}
-
-fn mount(
-    source: Option<&CString>,
-    target: &Path,
-    fs: Option<&CString>,
-    flags: libc::c_ulong,
-    data: Option<&CString>,
-) -> Result<(), String> {
-    let target = cpath(target)?;
-    let ptr = |s: Option<&CString>| s.map_or(std::ptr::null(), |s| s.as_ptr());
-    // SAFETY: all optional strings and the target outlive mount.
-    if unsafe {
-        libc::mount(
-            ptr(source),
-            target.as_ptr(),
-            ptr(fs),
-            flags,
-            ptr(data).cast(),
-        )
-    } != 0
-    {
-        return Err(format!(
-            "display mount failed: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    Ok(())
-}
-
-fn tmpfs(target: &Path) -> Result<(), String> {
-    mount(
-        Some(&c"kepr-display".to_owned()),
-        target,
-        Some(&c"tmpfs".to_owned()),
-        libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
-        Some(&c"size=64k,mode=0700".to_owned()),
-    )
 }
 
 #[cfg(test)]
