@@ -114,6 +114,22 @@ else
     PAM_DIR=""
 fi
 
+# Where this system keeps PAM modules: next to pam_unix.so.
+# The module installs on every run: /etc/pam.d/system-auth may reference
+# pam_kepr.so regardless of how the daemon runs, and a missing module logs
+# "PAM unable to dlopen" on each session.
+if ! PAM_UNIX="$(find /lib* /usr/lib* -name pam_unix.so -print -quit 2>/dev/null)"; then
+    PAM_UNIX=""
+fi
+if [ -n "$PAM_UNIX" ]; then
+    PAM_DIR="$(dirname "$PAM_UNIX")"
+    sudo install -o root -g root -m 0755 crates/kepr-pam/target/release/libpam_kepr.so "$PAM_DIR/pam_kepr.so"
+    ok "pam_kepr.so → $PAM_DIR/pam_kepr.so"
+else
+    warn "no pam_unix.so found, so the PAM module location is unknown: not installing pam_kepr.so"
+    PAM_DIR=""
+fi
+
 
 # Phase 2 ε: install the polkit action so creds set with
 # `--requires-consent` can prompt the user via the desktop's
