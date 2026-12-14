@@ -22,7 +22,7 @@ pub(super) fn run(
     }
     let mut env = build_env(adapter, 0, &HashMap::new(), inherited.into_iter());
     env.push(("KEPR_AGENT_HARNESS".into(), harness.into()));
-    if let Err(error) = private.stage(harness, 0, None, &mut env) {
+    if let Err(error) = private.stage(harness, 0, None, None, &mut env) {
         eprintln!("kepr: {error}");
         std::process::exit(125);
     }

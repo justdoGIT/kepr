@@ -8,6 +8,11 @@
 //
 // Config shapes follow the harnesses' docs as of 2026-10:
 //   omp:  ~/.config/omp/agent/models.yml (or PI_CODING_AGENT_DIR)
+//         providers.<bundled id>.{baseUrl,apiKey}: OMP cannot select a
+//         custom provider without a model catalog, so kepr overrides the
+//         ones OMP bundles instead (under those ids the two keys are
+//         kepr's; every other line is kept, and the backup has the old
+//         values)
 //   grok: ~/.grok/config.toml      [model.<key>] {model,base_url,env_key}
 //   opencode: ${XDG_CONFIG_HOME:-~/.config}/opencode/opencode.json
 //         provider.anthropic.options.{baseURL,apiKey} (serde_json, T12.13)
@@ -19,14 +24,7 @@ use kepr_core::protocol::Response;
 
 use crate::cli_ui;
 
-const OMP_ID: &str = "  kepr-anthropic:";
 const GROK_HEADER: &str = "[model.kepr-grok]";
-
-fn omp_block(port: u16) -> String {
-    format!(
-        "{OMP_ID}\n    baseUrl: http://127.0.0.1:{port}/anthropic\n    api: anthropic-messages\n    apiKey: KEPR_PH_ANTHROPIC\n"
-    )
-}
 
 fn grok_block(port: Option<u16>) -> String {
     let base_url = port.map_or_else(String::new, |p| {
@@ -45,56 +43,20 @@ fn join(lines: &[String]) -> String {
     s
 }
 
-pub fn upsert_omp(text: &str, port: Option<u16>) -> String {
-    let mut lines = lines_of(text);
-    let block = port.map(|port| lines_of(&omp_block(port)));
-    let Some(prov) = lines
-        .iter()
-        .position(|line| matches!(line.trim_end(), "providers:" | "providers: {}"))
-    else {
-        let Some(block) = block else {
-            return if text.trim().is_empty() {
-                "providers: {}\n".into()
-            } else {
-                text.to_string()
-            };
-        };
-        if !lines.is_empty() && !lines.last().is_some_and(|line| line.is_empty()) {
-            lines.push(String::new());
-        }
-        lines.push("providers:".into());
-        lines.extend(block);
-        return join(&lines);
+/// OMP cannot select a provider that has no model catalog, and its models
+/// live in the agent directory, so an ordinary (non-private) session needs
+/// the gate on a fixed port. A private workspace stages its own file.
+fn install_omp(path: &std::path::Path, port: Option<u16>) -> Result<bool, String> {
+    let Some(port) = port else {
+        return Err(
+            "OMP needs a fixed gate port: pass --port N (a session prints its port), or run a \
+             private workspace, which re-points models.yml per session"
+                .into(),
+        );
     };
-    let own = lines
-        .iter()
-        .skip(prov + 1)
-        .position(|line| line.trim_end() == OMP_ID);
-    if let Some(offset) = own {
-        let start = prov + 1 + offset;
-        let mut end = start + 1;
-        while end < lines.len() && (lines[end].starts_with("    ") || lines[end].trim().is_empty())
-        {
-            end += 1;
-        }
-        lines.splice(start..end, block.unwrap_or_default());
-    } else if let Some(block) = block {
-        lines.splice(prov + 1..prov + 1, block);
-    } else {
-        return text.to_string();
-    }
-    let has_entries = lines
-        .iter()
-        .skip(prov + 1)
-        .take_while(|line| line.starts_with(' ') || line.trim().is_empty())
-        .any(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'));
-    lines[prov] = if has_entries {
-        "providers:"
-    } else {
-        "providers: {}"
-    }
-    .into();
-    join(&lines)
+    apply(path, |text| {
+        crate::cli_agent_omp_config::apply(text, &crate::cli_agent_omp_config::all_entries(port))
+    })
 }
 
 pub fn upsert_grok(text: &str, port: Option<u16>) -> String {
@@ -222,18 +184,31 @@ pub fn apply(path: &std::path::Path, edit: impl Fn(&str) -> String) -> Result<bo
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let backup = path.with_extension(format!("kepr-backup-{ts}"));
         // 0600: harness configs often hold API keys, and a plain write
-        // would make the copy readable by every local user.
+        // would make the copy readable by every local user. Two edits in
+        // one second must not lose the first backup to the second.
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&backup)
-            .and_then(|mut f| f.write_all(old.as_bytes()))
-            .map_err(|e| format!("{}: {e}", backup.display()))?;
+        let (mut backup, mut attempt) = (path.with_extension(format!("kepr-backup-{ts}")), 0);
+        loop {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&backup)
+            {
+                Ok(mut f) => {
+                    f.write_all(old.as_bytes())
+                        .map_err(|e| format!("{}: {e}", backup.display()))?;
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    attempt += 1;
+                    backup = path.with_extension(format!("kepr-backup-{ts}-{attempt}"));
+                }
+                Err(e) => return Err(format!("{}: {e}", backup.display())),
+            }
+        }
     }
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -271,7 +246,7 @@ pub fn cmd_install(harness: &str, port: Option<u16>) -> Response {
                 std::env::var_os("PI_CODING_AGENT_DIR"),
                 std::env::var_os("XDG_CONFIG_HOME"),
             );
-            let r = apply(&p, |t| upsert_omp(t, port));
+            let r = install_omp(&p, port);
             (p, r)
         }
         "grok" => {
@@ -322,7 +297,11 @@ pub fn cmd_install(harness: &str, port: Option<u16>) -> Response {
                 "{harness} {what}: {} → kepr gate ({port_text})",
                 path.display()
             ));
-            cli_ui::info(&format!("start it with: kepr agent run {harness}"));
+            let start = match (harness, port) {
+                ("omp", Some(p)) => format!("kepr agent run omp --port {p}"),
+                _ => format!("kepr agent run {harness}"),
+            };
+            cli_ui::info(&format!("start it with: {start}"));
             Response::Pong
         }
         Err(e) => Response::fail(e),

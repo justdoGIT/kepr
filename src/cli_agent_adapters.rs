@@ -95,7 +95,8 @@ pub const ADAPTERS: &[Adapter<'static>] = &[
         ],
         port: None,
     },
-    // oh-my-pi: the kepr extension registers a provider at KEPR_GATE_URL.
+    // oh-my-pi: models.yml routes each bundled provider at the gate; the
+    // placeholders below cover the default anthropic/cloudflare/google set.
     Adapter {
         harness: "omp",
         program: "omp",

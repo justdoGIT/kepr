@@ -12,19 +12,32 @@ use std::path::{Path, PathBuf};
 
 use kepr_core::protocol::Response;
 
-use crate::cli_agent_install::{upsert_grok, upsert_omp};
+use crate::cli_agent_install::upsert_grok;
 use crate::cli_ui;
 
 #[path = "cli_agent_doctor_startup.rs"]
 mod startup;
 const USAGE: &str = "usage: kepr agent doctor [--port N] [--json]";
 
-type Upsert = fn(&str, Option<u16>) -> String;
+/// kepr's edit of a config file: `None` when the file offers no route to
+/// compare against (an OMP file with no gate line, so nothing is stale).
+type Edit = fn(&str, Option<u16>) -> Option<String>;
+
+/// OMP's providers are a fixed map in the agent directory: the expected
+/// file routes them at `--port`, or at the port it already carries.
+fn omp_edit(text: &str, port: Option<u16>) -> Option<String> {
+    let port = port.or_else(|| crate::cli_agent_omp::port_in(text))?;
+    crate::cli_agent_omp_config::retarget(text, port)
+}
+
+fn grok_edit(text: &str, port: Option<u16>) -> Option<String> {
+    Some(upsert_grok(text, port))
+}
 
 /// (harness, config file under HOME, kepr's edit of it)
-const HARNESSES: &[(&str, &str, Upsert)] = &[
-    ("omp", ".config/omp/agent/models.yml", upsert_omp),
-    ("grok", ".grok/config.toml", upsert_grok),
+const HARNESSES: &[(&str, &str, Edit)] = &[
+    ("omp", ".config/omp/agent/models.yml", omp_edit),
+    ("grok", ".grok/config.toml", grok_edit),
 ];
 
 pub enum Check {
@@ -35,21 +48,22 @@ pub enum Check {
 
 /// Configured iff kepr's own edit would leave the file as it is (the
 /// edits end a file with one newline, so a missing one isn't drift).
-fn check_config(text: Option<&str>, port: Option<u16>, upsert: Upsert) -> Check {
+fn check_config(text: Option<&str>, port: Option<u16>, edit: Edit) -> Check {
     let Some(text) = text else {
         return Check::NotInstalled;
     };
     let target = port.map_or_else(|| "the session gate".to_string(), |p| format!("port {p}"));
-    if upsert(text, port).trim_end() == text.trim_end() {
-        Check::Ok(format!("routes through {target}"))
-    } else {
-        Check::Problem(format!("does not route through {target}"))
+    match edit(text, port) {
+        Some(expected) if expected.trim_end() == text.trim_end() => {
+            Check::Ok(format!("routes through {target}"))
+        }
+        _ => Check::Problem(format!("does not route through {target}")),
     }
 }
 
-fn read_config(path: &Path, port: Option<u16>, upsert: Upsert) -> Check {
+fn read_config(path: &Path, port: Option<u16>, edit: Edit) -> Check {
     match std::fs::read_to_string(path) {
-        Ok(t) => check_config(Some(&t), port, upsert),
+        Ok(t) => check_config(Some(&t), port, edit),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Check::NotInstalled,
         Err(e) => Check::Problem(format!("cannot be read ({})", e.kind())),
     }
@@ -69,9 +83,10 @@ impl Report {
     }
 
     fn fix(&self) -> String {
-        match self.port {
-            Some(p) => format!("kepr agent install {} --port {p}", self.harness),
-            None => format!("kepr agent install {}", self.harness),
+        match (self.harness, self.port) {
+            (harness, Some(p)) => format!("kepr agent install {harness} --port {p}"),
+            ("omp", None) => "kepr agent install omp --port PORT".into(),
+            (harness, None) => format!("kepr agent install {harness}"),
         }
     }
 
@@ -135,7 +150,7 @@ fn reports_at(
 ) -> Vec<Report> {
     HARNESSES
         .iter()
-        .map(|&(harness, rel, upsert)| {
+        .map(|&(harness, rel, edit)| {
             let config_path = if harness == "omp" {
                 crate::cli_agent_install::omp_config(home, agent_dir.clone(), xdg.clone())
             } else {
@@ -144,7 +159,7 @@ fn reports_at(
             let mut r = Report {
                 harness,
                 port,
-                config: read_config(&config_path, port, upsert),
+                config: read_config(&config_path, port, edit),
                 config_path,
                 startup: None,
             };

@@ -54,9 +54,10 @@ impl PreparedLaunch {
         harness: &str,
         port: u16,
         ca: Option<&str>,
+        models: Option<&str>,
         env: &mut Vec<(String, String)>,
     ) -> Result<(), &'static str> {
-        runtime_config::stage(&self.session, harness, port, ca, env)
+        runtime_config::stage(&self.session, harness, port, ca, models, env)
     }
 
     pub(crate) fn run(mut self, argv: &[String], env: Vec<(String, String)>, port: u16) -> ! {

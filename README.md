@@ -52,7 +52,7 @@ kepr agent add ANTHROPIC_API_KEY --for anthropic
 kepr agent add XAI_API_KEY --for xai
 kepr agent add OPENAI_API_KEY --for openai
 
-kepr agent install omp                  # one-time plugin/config integration
+kepr agent install omp --port 8787      # one-time OMP config (fixed port)
 kepr agent install grok                 # Grok Build, not community grok-cli
 
 kepr agent run omp                      # from the project directory
@@ -196,11 +196,17 @@ kepr agent run omp -- omp "your prompt here"
 
 ### `kepr agent install HARNESS` — One-time harness integration
 
-Installs the harness-specific plugin/config integration so it can use Kepr's sealed credentials. Run once per harness per machine.
+Points the harness's own configuration at the gate so it can use Kepr's sealed
+credentials. Run once per harness per machine; changed files are backed up as
+`<file>.kepr-backup-<timestamp>`. OMP reads providers before the session
+environment exists, so it needs a fixed port; an ordinary `kepr agent run omp`
+reuses the port recorded in its `models.yml` and refuses to start when that
+file is missing or names another port. A private workspace stages its own
+`models.yml` and needs no fixed port.
 
 ```bash
-# Install OMP plugin/config integration
-kepr agent install omp
+# Install OMP config (fixed gate port)
+kepr agent install omp --port 8787
 
 # Install Grok Build integration (not community grok-cli)
 kepr agent install grok
@@ -298,7 +304,7 @@ USAGE:
   kepr agent add NAME [--for PROVIDER]... [--stdin|--from-clipboard]
   kepr agent add-cloudflare
   kepr agent run HARNESS [--workspace PATH | --workspace-session SESSION] [--window] [--security-preset private-cloud|local-only] [--compatibility [--no-sandbox]] [--port N] [--max-requests N] [--max-tokens N] [--rate N] [--max-requests-day N] [--max-tokens-day N] [-- ARGV...]
-  kepr agent install omp|grok|opencode|claude|codex|cursor|copilot
+  kepr agent install omp|grok|opencode|claude|codex|cursor|copilot [--port N]
   kepr agent doctor [--port N] [--json]
   kepr agent shim HARNESS [--dir DIR] [--remove]
   kepr agent ls

@@ -2,6 +2,15 @@
 use std::collections::HashMap;
 
 #[test]
+fn omp_sessions_must_match_the_port_its_models_yml_routes_to() {
+    assert_eq!(omp_gate_port(None, 7878), Ok(Some(7878)));
+    assert_eq!(omp_gate_port(Some(7878), 7878), Ok(Some(7878)));
+    let error = omp_gate_port(Some(9000), 7878).unwrap_err();
+    assert!(error.contains("routes to port 7878"), "{error}");
+    assert!(error.contains("--port 9000"), "{error}");
+}
+
+#[test]
 fn codex_cannot_fall_back_to_an_unprotected_process() {
     use super::*;
     assert_eq!(

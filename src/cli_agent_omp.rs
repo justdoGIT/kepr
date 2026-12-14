@@ -1,9 +1,42 @@
-//! OMP receives route metadata and placeholders, never credential values.
+//! OMP loads its providers from `models.yml` in its agent directory: the
+//! base URLs point at this session's gate and each `apiKey` is the *name*
+//! of an environment variable holding a placeholder. No extension exists
+//! any more, and no credential value ever leaves the daemon.
 use kepr_core::{gate_protocol::GateRoute, protocol::CredInfo};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+
+/// (kepr provider name, OMP provider id, catalog base path): the
+/// providers OMP bundles. A credential bound to any other host keeps an
+/// `https+host+credential` route (the egress proxy still serves it) but
+/// OMP cannot select it — `models.yml` only overrides bundled providers.
+pub(crate) const OMP_PROVIDERS: &[(&str, &str, &str)] = &[
+    ("anthropic", "anthropic", ""),
+    ("openai", "openai", "/v1"),
+    ("google", "google", "/v1beta"),
+    ("xai", "xai", "/v1"),
+    ("groq", "groq", "/openai/v1"),
+    ("openrouter", "openrouter", "/api/v1"),
+    ("fireworks", "fireworks", "/inference/v1"),
+    ("moonshot", "moonshot", "/v1"),
+    ("venice", "venice", "/api/v1"),
+    ("deepseek", "deepseek", "/v1"),
+    ("mistral", "mistral", "/v1"),
+    // kepr's Cloudflare AI Gateway login is OMP's provider of this name;
+    // the gate serves it under `/cloudflare/compat`.
+    ("cloudflare", "cloudflare-ai-gateway", "/compat"),
+];
+
+/// The environment variable the generated `apiKey` names.
+pub fn provider_variable(kepr_provider: &str) -> String {
+    format!(
+        "{}{}",
+        kepr_core::providers::GIT_PH_PREFIX,
+        kepr_provider.to_ascii_uppercase().replace('-', "_")
+    )
+}
 
 pub fn routes(sealed: &[CredInfo]) -> Result<Vec<GateRoute>, String> {
-    let mut destinations = std::collections::BTreeSet::new();
+    let mut destinations = BTreeMap::new();
     for credential in sealed
         .iter()
         .filter(|c| c.sealed == Some(true) && c.db_kind.is_none() && c.aws_sigv4 != Some(true))
@@ -12,14 +45,38 @@ pub fn routes(sealed: &[CredInfo]) -> Result<Vec<GateRoute>, String> {
             let Some(host) = bound.strip_suffix(":443") else {
                 continue;
             };
-            if let Some(key) = kepr_core::http_route::key(host, &credential.name) {
-                destinations.insert((key, credential.name.clone()));
+            match kepr_core::providers::by_host(host) {
+                // A bundled provider is addressed by its name, and only
+                // once: an OMP provider names a single placeholder
+                // variable, so the first account listed wins. Other
+                // accounts stay reachable through the egress proxy.
+                Some(provider)
+                    if OMP_PROVIDERS
+                        .iter()
+                        .any(|(kepr, ..)| *kepr == provider.name) =>
+                {
+                    destinations
+                        .entry(provider.name.to_string())
+                        .or_insert_with(|| credential.name.clone());
+                }
+                // Anything else keeps one route per account (the egress
+                // proxy matches the placeholder in the CONNECT).
+                _ => {
+                    if let Some(key) = kepr_core::http_route::key(host, &credential.name) {
+                        destinations.insert(key, credential.name.clone());
+                    }
+                }
             }
         }
     }
-    if destinations.is_empty() {
+    if !destinations
+        .keys()
+        .any(|provider| OMP_PROVIDERS.iter().any(|(kepr, ..)| *kepr == provider))
+    {
         return Err(
-            "OMP needs a sealed API credential with an HTTPS host binding; use kepr agent add NAME"
+            "OMP needs a sealed API credential for a model provider it bundles (anthropic, \
+             openai, google, xai, groq, openrouter, fireworks, moonshot, venice, deepseek, \
+             mistral, cloudflare); use `kepr agent add NAME`"
                 .into(),
         );
     }
@@ -55,152 +112,73 @@ pub fn privacy_routes(sealed: &[CredInfo]) -> Result<Vec<GateRoute>, String> {
     Ok(routes)
 }
 
+/// The `providers:` entries for one gate port, in `models.yml` order: every
+/// bundled provider this session routes, with its gate URL and the name of
+/// its placeholder variable.
+pub(crate) fn entries(
+    routes: &[GateRoute],
+    port: u16,
+) -> Vec<(&'static str, &'static str, String)> {
+    OMP_PROVIDERS
+        .iter()
+        .filter(|(kepr, ..)| routes.iter().any(|route| route.provider == *kepr))
+        .map(|(kepr, id, path)| (*id, *kepr, format!("http://127.0.0.1:{port}/{kepr}{path}")))
+        .collect()
+}
+
+/// The `models.yml` a private session stages: OMP's own providers,
+/// re-pointed at the gate. `providers: {}` when the session has no route
+/// (OMP then offers only its bundled model list, which fails closed).
+pub fn models(routes: &[GateRoute], port: u16) -> String {
+    crate::cli_agent_omp_config::apply("", &entries(routes, port))
+}
+
+/// Only the placeholder variables the generated `models.yml` names. The
+/// adapter already exports the providers it declares; this covers the rest.
 pub fn env(
     routes: &[GateRoute],
     placeholders: &HashMap<String, String>,
 ) -> Result<Vec<(String, String)>, String> {
-    let mut env = std::collections::BTreeMap::new();
-    let mut metadata = Vec::new();
-    for route in routes {
-        let Some((host, credential)) = kepr_core::http_route::parse(&route.provider) else {
+    let mut env = BTreeMap::new();
+    for (kepr_provider, ..) in OMP_PROVIDERS {
+        if !routes.iter().any(|route| route.provider == *kepr_provider) {
             continue;
-        };
+        }
         let placeholder = placeholders
-            .get(&route.provider)
+            .get(*kepr_provider)
             .filter(|p| p.starts_with("kepr-ph-"))
             .ok_or("OMP did not receive its route placeholders")?;
-        let variable = format!("KEPR_OMP_KEY_{}", route.slot);
-        metadata.push(serde_json::json!({"host": host, "credential": credential, "route": route.provider, "variable": variable}));
-        env.insert(variable, placeholder.clone());
-        // Keep harness/process controls separate from credential aliases.
-        if !credential.starts_with("KEPR_")
-            && !credential.starts_with("XDG_")
-            && !crate::cli_agent_run::reserved_environment_name(credential)
-            && !matches!(
-                credential,
-                "HOME" | "PATH" | "SHELL" | "PI_CODING_AGENT_DIR"
-            )
-        {
-            env.entry(credential.to_string())
-                .or_insert_with(|| placeholder.clone());
-        }
+        env.insert(provider_variable(kepr_provider), placeholder.clone());
     }
-    env.insert(
-        "KEPR_OMP_ROUTES".into(),
-        serde_json::to_string(&metadata).map_err(|_| "could not encode OMP routes")?,
-    );
     Ok(env.into_iter().collect())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    fn credential(name: &str, hosts: &[&str]) -> CredInfo {
-        CredInfo {
-            name: name.into(),
-            sealed: Some(true),
-            bound_hosts: Some(hosts.iter().map(|s| s.to_string()).collect()),
-            ..Default::default()
-        }
-    }
-    #[test]
-    fn omp_routes_use_bindings_and_keep_accounts_distinct() {
-        let mut unsealed = credential("UNSEALED", &["api.example.com:443"]);
-        unsealed.sealed = None;
-        let mut db = credential("DB", &["database.example.com:443"]);
-        db.db_kind = Some("postgres".into());
-        let routes = routes(&[
-            credential(
-                "WORK",
-                &[
-                    "api.example.com:443",
-                    "other.example.com:443",
-                    "insecure.example.com:80",
-                ],
-            ),
-            credential("PERSONAL", &["api.example.com:443"]),
-            unsealed,
-            db,
-        ])
-        .unwrap();
-        assert_eq!(routes.len(), 3);
-        kepr_core::gate_protocol::validate_routes(&routes).unwrap();
-        assert!(routes
-            .iter()
-            .all(|r| matches!(r.cred.as_str(), "WORK" | "PERSONAL")));
-        let ph = routes
-            .iter()
-            .map(|r| (r.provider.clone(), format!("kepr-ph-example-{}", r.slot)))
-            .collect();
-        let vars: HashMap<_, _> = env(&routes, &ph).unwrap().into_iter().collect();
-        assert!(vars["WORK"].starts_with("kepr-ph-"));
-        let metadata: serde_json::Value = serde_json::from_str(&vars["KEPR_OMP_ROUTES"]).unwrap();
-        assert_eq!(metadata.as_array().unwrap().len(), 3);
-        assert!(!vars["KEPR_OMP_ROUTES"].contains("kepr-ph-"));
-        assert!(env(&routes, &HashMap::new()).is_err());
-    }
-    #[test]
-    fn omp_reports_empty_or_oversized_inventory() {
-        assert!(routes(&[]).is_err());
-        let creds: Vec<_> = (0..=kepr_core::http_route::MAX_ROUTES)
-            .map(|i| credential(&format!("KEY_{i}"), &["api.example.com:443"]))
-            .collect();
-        assert!(routes(&creds).is_err());
-    }
-
-    #[test]
-    fn required_omp_routes_exclude_uninspected_keys_and_keep_account_identity() {
-        let routes = privacy_routes(&[
-            credential("WORK", &["api.openai.com:443"]),
-            credential("PERSONAL", &["api.openai.com:443"]),
-            credential("ADMIN", &["api.github.com:443"]),
-            credential("CUSTOM", &["uninspected.example.invalid:443"]),
-        ])
-        .unwrap();
-        assert_eq!(routes.len(), 2);
-        assert!(routes
-            .iter()
-            .all(|r| matches!(r.cred.as_str(), "WORK" | "PERSONAL")));
-        assert_eq!(
-            routes.iter().map(|r| r.slot).collect::<Vec<_>>(),
-            vec![0, 1]
-        );
-        assert!(privacy_routes(&[credential("ADMIN", &["api.github.com:443"])]).is_err());
-    }
-
-    #[test]
-    fn omp_credential_aliases_cannot_override_runtime_or_proxy_controls() {
-        for name in [
-            "LD_PRELOAD",
-            "LD_LIBRARY_PATH",
-            "DYLD_INSERT_LIBRARIES",
-            "NODE_OPTIONS",
-            "PYTHONPATH",
-            "BASH_ENV",
-            "HTTPS_PROXY",
-            "SSL_CERT_FILE",
-            "DATABASE_URL",
-            "CODEX_HOME",
-            "LANG",
-            "AWS_REGION",
-            "DOCKER_CONFIG",
-            "REGISTRY_AUTH_FILE",
-            "NPM_CONFIG_USERCONFIG",
-            "CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE",
-            "KUBECONFIG",
-            "AWS_CONFIG_FILE",
-        ] {
-            let routes = routes(&[credential(name, &["api.example.com:443"])]).unwrap();
-            let placeholders = routes
-                .iter()
-                .map(|r| (r.provider.clone(), "kepr-ph-test".to_string()))
-                .collect();
-            let vars = env(&routes, &placeholders).unwrap();
-            assert!(
-                !vars.iter().any(|(key, _)| key == name),
-                "reserved alias was exported: {name}"
-            );
-            assert!(vars.iter().any(|(key, _)| key.starts_with("KEPR_OMP_KEY_")));
-        }
-    }
+/// The gate port `kepr agent install omp --port N` wrote into the agent
+/// directory, so an ordinary session can find the port it was set up for.
+pub fn installed_port() -> Result<u16, String> {
+    let home = std::env::var_os("HOME").ok_or("HOME is required to locate OMP configuration")?;
+    let path = crate::cli_agent_install::omp_config(
+        std::path::Path::new(&home),
+        std::env::var_os("PI_CODING_AGENT_DIR"),
+        std::env::var_os("XDG_CONFIG_HOME"),
+    );
+    let text = std::fs::read_to_string(&path).map_err(|_| {
+        "OMP is not configured for kepr; run `kepr agent install omp --port PORT`, or pass --port"
+            .to_string()
+    })?;
+    port_in(&text).ok_or_else(|| {
+        "OMP does not route through a kepr gate port; run `kepr agent install omp --port PORT`, \
+         or pass --port"
+            .to_string()
+    })
 }
+
+/// The first `baseUrl` pointing at a loopback gate (not, say, a local
+/// model provider on another port).
+pub fn port_in(text: &str) -> Option<u16> {
+    crate::cli_agent_omp_config::gate_port(text)
+}
+
+#[cfg(test)]
+#[path = "cli_agent_omp_tests.rs"]
+mod tests;
