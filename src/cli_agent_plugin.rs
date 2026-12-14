@@ -94,7 +94,10 @@ pub fn upsert_block(text: &str, body: &str) -> String {
 /// SKILL without its `---` front matter (for AGENTS.md).
 fn skill_body() -> &'static str {
     let skill = SKILL;
-    let after_fm = skill.split_once("\n---\n").map(|(_, rest)| rest).unwrap_or(skill);
+    let after_fm = skill
+        .split_once("\n---\n")
+        .map(|(_, rest)| rest)
+        .unwrap_or(skill);
     after_fm.trim_start()
 }
 
@@ -139,9 +142,8 @@ pub fn install_guidance(
             let body = skill_body();
             let new_text = upsert_block(&text, body);
             if text != new_text {
-                crate::cli_agent_install::apply(&path, |_| new_text.clone()).map(|changed| {
-                    Some((path, changed))
-                })
+                crate::cli_agent_install::apply(&path, |_| new_text.clone())
+                    .map(|changed| Some((path, changed)))
             } else {
                 Ok(Some((path, false)))
             }
@@ -182,13 +184,16 @@ mod tests {
     fn upsert_block_preserves_crlf() {
         let text = "a\r\n<!-- kepr:begin -->\r\nold\r\n<!-- kepr:end -->\r\nb";
         let out = upsert_block(text, "NEW");
-        assert_eq!(out, "a\r\n<!-- kepr:begin -->\r\nNEW\r\n<!-- kepr:end -->\r\nb");
+        assert_eq!(
+            out,
+            "a\r\n<!-- kepr:begin -->\r\nNEW\r\n<!-- kepr:end -->\r\nb"
+        );
     }
 
     #[test]
     fn skill_body_strips_front_matter() {
         let body = skill_body();
-        assert!(!body.starts_with("---"));        
+        assert!(!body.starts_with("---"));
         assert!(body.contains("kepr"));
     }
 

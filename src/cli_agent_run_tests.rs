@@ -247,7 +247,10 @@ fn any_harness_cache_requires_isolation_before_compatibility_probe() {
     assert_eq!(mode, SandboxMode::Required);
     assert!(launch::after_probe(mode, false, Err("unavailable".into())).is_err());
     std::fs::remove_file(cache).unwrap();
-    assert_eq!(launch::cache_sandbox(SandboxMode::Off, &env), Ok(SandboxMode::Off));
+    assert_eq!(
+        launch::cache_sandbox(SandboxMode::Off, &env),
+        Ok(SandboxMode::Off)
+    );
     let unsafe_env = vec![("CODEX_HOME".into(), "relative".into())];
     assert!(launch::cache_sandbox(SandboxMode::Auto, &unsafe_env).is_err());
 }
@@ -269,7 +272,14 @@ fn host_exec_creation_is_private_despite_a_permissive_inherited_umask() {
     launch::private_creation(&mut command);
     assert!(command.status().unwrap().success());
     for (name, mode) in [("private-dir", 0o700), ("private-file", 0o600)] {
-        assert_eq!(std::fs::metadata(root.path().join(name)).unwrap().permissions().mode() & 0o777, mode);
+        assert_eq!(
+            std::fs::metadata(root.path().join(name))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            mode
+        );
     }
 }
 
@@ -281,6 +291,14 @@ fn selected_claude_and_gemini_config_roots_remain_allowlisted() {
     ];
     for (index, harness) in ["claude", "gemini"].iter().enumerate() {
         let adapter = cli_agent_adapters::lookup(harness).unwrap();
-        assert_eq!(build_env(adapter, 7000, &HashMap::new(), inherited.clone().into_iter()), [inherited[index].clone()]);
+        assert_eq!(
+            build_env(
+                adapter,
+                7000,
+                &HashMap::new(),
+                inherited.clone().into_iter()
+            ),
+            [inherited[index].clone()]
+        );
     }
 }

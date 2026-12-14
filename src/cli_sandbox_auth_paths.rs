@@ -5,9 +5,13 @@ use std::path::{Component, Path, PathBuf};
 pub(super) fn validate(path: &Path) -> Result<(), String> {
     if !path.is_absolute()
         || path.as_os_str().as_encoded_bytes().contains(&0)
-        || path.components().any(|part| matches!(part, Component::ParentDir))
+        || path
+            .components()
+            .any(|part| matches!(part, Component::ParentDir))
     {
-        return Err("credential cache paths must be absolute and contain no parent traversal or NUL".into());
+        return Err(
+            "credential cache paths must be absolute and contain no parent traversal or NUL".into(),
+        );
     }
     Ok(())
 }

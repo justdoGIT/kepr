@@ -93,7 +93,8 @@ fn every_documented_override_is_discovered_before_harness_allowlisting() {
     let dir = tempfile::tempdir().unwrap();
     let mut env = environment(dir.path());
     let overrides = [
-        ("CODEX_HOME", "auth.json"), ("CLAUDE_CONFIG_DIR", ".credentials.json"),
+        ("CODEX_HOME", "auth.json"),
+        ("CLAUDE_CONFIG_DIR", ".credentials.json"),
         ("GEMINI_CLI_HOME", ".gemini/oauth_creds.json"),
         ("PI_CODING_AGENT_DIR", "auth.json"),
         ("XDG_CONFIG_HOME", "omp/agent/auth.json"),
@@ -112,10 +113,15 @@ fn every_documented_override_is_discovered_before_harness_allowlisting() {
     }
     let adc = dir.path().join("application-credential.json");
     cache(&adc);
-    env.push(("GOOGLE_APPLICATION_CREDENTIALS".into(), adc.display().to_string()));
+    env.push((
+        "GOOGLE_APPLICATION_CREDENTIALS".into(),
+        adc.display().to_string(),
+    ));
     expected.push(adc);
     let masked = files(&env).unwrap();
-    for path in expected { assert!(masked.contains(&path), "missing {path:?}"); }
+    for path in expected {
+        assert!(masked.contains(&path), "missing {path:?}");
+    }
 }
 
 #[test]
@@ -149,7 +155,10 @@ fn named_profiles_and_custom_database_targets_include_orphaned_sidecars() {
     env.extend([
         ("PI_CONFIG_DIR".into(), ".custom-omp".into()),
         ("OMP_PROFILE".into(), "work".into()),
-        ("XDG_DATA_HOME".into(), dir.path().join("data").display().to_string()),
+        (
+            "XDG_DATA_HOME".into(),
+            dir.path().join("data").display().to_string(),
+        ),
         ("OPENCODE_DB".into(), "custom.db".into()),
     ]);
     let expected = [
@@ -158,9 +167,13 @@ fn named_profiles_and_custom_database_targets_include_orphaned_sidecars() {
         "data/opencode/custom.db-wal",
         ".local/share/opencode/opencode.db-shm",
     ];
-    for name in expected { cache(&dir.path().join(name)); }
+    for name in expected {
+        cache(&dir.path().join(name));
+    }
     let masked = files(&env).unwrap();
-    for name in expected { assert!(masked.contains(&dir.path().join(name))); }
+    for name in expected {
+        assert!(masked.contains(&dir.path().join(name)));
+    }
     assert!(validate_selected("omp", &env).is_err());
     assert!(validate_selected("opencode", &env).is_err());
     env.push(("PI_PROFILE".into(), "../../escape".into()));
@@ -173,17 +186,25 @@ fn named_profiles_and_custom_database_targets_include_orphaned_sidecars() {
 fn documented_default_files_are_isolated_without_masking_generic_settings() {
     let dir = tempfile::tempdir().unwrap();
     let names = [
-        ".claude/.credentials.json", ".gemini/oauth_creds.json",
-        ".gemini/gemini-credentials.json", ".gemini/mcp-oauth-tokens.json",
-        ".gemini/a2a-oauth-tokens.json", ".pi/agent/auth.json",
-        ".omp/agent/auth.json", ".config/omp/agent/auth.json",
+        ".claude/.credentials.json",
+        ".gemini/oauth_creds.json",
+        ".gemini/gemini-credentials.json",
+        ".gemini/mcp-oauth-tokens.json",
+        ".gemini/a2a-oauth-tokens.json",
+        ".pi/agent/auth.json",
+        ".omp/agent/auth.json",
+        ".config/omp/agent/auth.json",
         ".local/share/opencode/auth.json",
     ];
-    for name in names { cache(&dir.path().join(name)); }
+    for name in names {
+        cache(&dir.path().join(name));
+    }
     let settings = dir.path().join(".claude/settings.json");
     cache(&settings);
     let masked = files(&environment(dir.path())).unwrap();
-    for name in names { assert!(masked.contains(&dir.path().join(name))); }
+    for name in names {
+        assert!(masked.contains(&dir.path().join(name)));
+    }
     assert!(!masked.contains(&settings));
 }
 
@@ -222,7 +243,13 @@ fn observed_legacy_pi_roots_include_auth_json_and_mixed_database_sidecars() {
     std::fs::create_dir(&legacy).unwrap();
     symlink(&legacy, dir.path().join(".config/pi")).unwrap();
     let custom = dir.path().join("custom-config");
-    let names = ["auth.json", "agent/auth.json", "agent/agent.db", "agent/agent.db-wal", "agent/agent.db-shm"];
+    let names = [
+        "auth.json",
+        "agent/auth.json",
+        "agent/agent.db",
+        "agent/agent.db-wal",
+        "agent/agent.db-shm",
+    ];
     let mut env = environment(dir.path());
     env.push(("XDG_CONFIG_HOME".into(), custom.display().to_string()));
     for name in names {
@@ -235,6 +262,8 @@ fn observed_legacy_pi_roots_include_auth_json_and_mixed_database_sidecars() {
         assert!(masked.contains(&legacy.join(name)));
         assert!(masked.contains(&custom.join("pi").join(name)));
     }
-    assert!(validate_selected("omp", &env).unwrap_err().contains("unsupported credential broker"));
+    assert!(validate_selected("omp", &env)
+        .unwrap_err()
+        .contains("unsupported credential broker"));
     assert!(validate_selected("claude", &env).is_ok());
 }

@@ -506,10 +506,7 @@ mod tests {
             }
             // Internet and AF_UNIX still work (workspace is netns/mount-isolated;
             // abstract sockets are needed for omp/pi-natives local locks).
-            for (bit, family) in [
-                (1u8, libc::AF_INET),
-                (2, libc::AF_UNIX),
-            ] {
+            for (bit, family) in [(1u8, libc::AF_INET), (2, libc::AF_UNIX)] {
                 let fd = libc::syscall(
                     libc::SYS_socket,
                     family as libc::c_ulong,

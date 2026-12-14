@@ -160,13 +160,8 @@ fn run(raw: &[String]) -> Result<(), String> {
         return Ok(());
     }
     let path_var = std::env::var_os("PATH").unwrap_or_default();
-    let real = find_real(program, &path_var, &dir).ok_or_else(|| {
-        format!(
-            "{} not found on PATH (outside {})",
-            program,
-            dir.display()
-        )
-    })?;
+    let real = find_real(program, &path_var, &dir)
+        .ok_or_else(|| format!("{} not found on PATH (outside {})", program, dir.display()))?;
     let kepr = std::env::current_exe().map_err(|e| format!("can't locate kepr: {e}"))?;
     if let Some(p) = [&kepr, &real, &dir]
         .into_iter()

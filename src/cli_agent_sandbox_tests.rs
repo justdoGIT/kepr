@@ -133,16 +133,29 @@ fn actual_sandbox_masks_cache_names_targets_and_uses_private_creation_modes() {
     symlink(&target, &name).unwrap();
     let mut expected = vec![name, target.clone()];
     for (index, relative) in [
-        ".claude/.credentials.json", ".gemini/oauth_creds.json",
+        ".claude/.credentials.json",
+        ".gemini/oauth_creds.json",
         ".gemini/gemini-credentials.json",
-        ".gemini/mcp-oauth-tokens.json", ".gemini/a2a-oauth-tokens.json",
-        ".pi/agent/auth.json", ".omp/agent/auth.json", ".omp/agent/agent.db",
-        ".config/pi/auth.json", ".config/pi/agent/auth.json", ".config/pi/agent/agent.db",
-        ".config/pi/agent/agent.db-wal", ".config/pi/agent/agent.db-shm",
-        ".config/omp/agent/agent.db-wal", ".config/omp/agent/agent.db-shm",
-        ".local/share/opencode/auth.json", ".local/share/opencode/opencode.db",
-        ".local/share/opencode/opencode.db-wal", ".local/share/opencode/opencode.db-shm",
-    ].iter().enumerate() {
+        ".gemini/mcp-oauth-tokens.json",
+        ".gemini/a2a-oauth-tokens.json",
+        ".pi/agent/auth.json",
+        ".omp/agent/auth.json",
+        ".omp/agent/agent.db",
+        ".config/pi/auth.json",
+        ".config/pi/agent/auth.json",
+        ".config/pi/agent/agent.db",
+        ".config/pi/agent/agent.db-wal",
+        ".config/pi/agent/agent.db-shm",
+        ".config/omp/agent/agent.db-wal",
+        ".config/omp/agent/agent.db-shm",
+        ".local/share/opencode/auth.json",
+        ".local/share/opencode/opencode.db",
+        ".local/share/opencode/opencode.db-wal",
+        ".local/share/opencode/opencode.db-shm",
+    ]
+    .iter()
+    .enumerate()
+    {
         let name = home.join(relative);
         let target = root.path().join(format!("redirected-{index}"));
         std::fs::create_dir_all(name.parent().unwrap()).unwrap();
@@ -163,14 +176,25 @@ fn actual_sandbox_masks_cache_names_targets_and_uses_private_creation_modes() {
     assert!(runner >= 0);
     if runner == 0 {
         // SAFETY: umask takes no pointers and only changes this forked child's mask.
-        unsafe { libc::umask(0); }
+        unsafe {
+            libc::umask(0);
+        }
         let code = run_status(plan);
         // SAFETY: terminate this test-owned child without running inherited destructors.
-        unsafe { libc::_exit(code); }
+        unsafe {
+            libc::_exit(code);
+        }
     }
     assert_eq!(wait_code(runner), 0);
     for (name, mode) in [("private-dir", 0o700), ("private-file", 0o600)] {
-        assert_eq!(std::fs::metadata(home.join(name)).unwrap().permissions().mode() & 0o777, mode);
+        assert_eq!(
+            std::fs::metadata(home.join(name))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            mode
+        );
     }
     assert_eq!(std::fs::read(target).unwrap(), b"synthetic-sentinel");
 }

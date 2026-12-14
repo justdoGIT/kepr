@@ -117,8 +117,7 @@ pub fn filter_routes_for_dir(
 }
 
 pub fn filter_routes(routes: Vec<GateRoute>) -> Result<Vec<GateRoute>, String> {
-    let cwd = std::env::current_dir()
-        .map_err(|e| format!("current_dir failed: {e}"))?;
+    let cwd = std::env::current_dir().map_err(|e| format!("current_dir failed: {e}"))?;
     let policy = load_policy()?;
     filter_routes_for_dir(&cwd, routes, &policy)
 }
@@ -213,12 +212,9 @@ pub fn check_hook_in(
 }
 
 pub fn check_hook(event: &str, input: &Value) -> Result<Option<String>, String> {
-    let cwd = std::env::current_dir()
-        .map_err(|e| format!("current_dir failed: {e}"))?;
+    let cwd = std::env::current_dir().map_err(|e| format!("current_dir failed: {e}"))?;
     let policy = load_policy()?;
-    check_hook_in(event, input, &cwd, &policy, &|k| {
-        std::env::var(k).ok()
-    })
+    check_hook_in(event, input, &cwd, &policy, &|k| std::env::var(k).ok())
 }
 
 #[cfg(test)]

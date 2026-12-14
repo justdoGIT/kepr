@@ -50,7 +50,9 @@ pub(crate) struct Tables<'a> {
 fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
-        && name.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'_')
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'_')
 }
 
 fn valid_program(program: &str) -> bool {
@@ -58,19 +60,25 @@ fn valid_program(program: &str) -> bool {
         && program.len() <= 255
         && program != "."
         && program != ".."
-        && program.bytes().all(|c| c.is_ascii_alphanumeric() || b"._+-".contains(&c))
+        && program
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._+-".contains(&c))
 }
 
 fn valid_credential(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 128
-        && name.bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
 }
 
 fn valid_env(name: &str) -> bool {
     let mut bytes = name.bytes();
     name.len() <= 128
-        && bytes.next().is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
+        && bytes
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
         && bytes.all(|c| c.is_ascii_alphanumeric() || c == b'_')
         && !crate::cli_agent_run::reserved_environment_name(name)
 }
@@ -78,7 +86,9 @@ fn valid_env(name: &str) -> bool {
 fn valid_path(path: &str) -> bool {
     (path.is_empty() || path.starts_with('/'))
         && path.len() <= 1024
-        && path.bytes().all(|c| c.is_ascii_alphanumeric() || b"/._-".contains(&c))
+        && path
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"/._-".contains(&c))
         && !path.split('/').any(|part| part == "." || part == "..")
 }
 
@@ -88,7 +98,9 @@ impl HarnessConfig {
         // profile might accidentally contain a credential.
         let input: Input = toml::from_str(text).map_err(|_| "invalid harness configuration")?;
         if !valid_program(&input.program)
-            || super::ADAPTERS.iter().any(|adapter| adapter.program == input.program)
+            || super::ADAPTERS
+                .iter()
+                .any(|adapter| adapter.program == input.program)
             || input.routes.is_empty()
             || input.routes.len() > kepr_core::http_route::MAX_ROUTES
         {
@@ -108,7 +120,9 @@ impl HarnessConfig {
                 return Err("invalid harness route or environment mapping".into());
             }
             let provider = match (route.provider, route.host) {
-                (Some(provider), None) if kepr_core::providers::lookup(&provider).is_some() => provider,
+                (Some(provider), None) if kepr_core::providers::lookup(&provider).is_some() => {
+                    provider
+                }
                 (None, Some(host)) => kepr_core::http_route::key(&host, &route.credential)
                     .ok_or("invalid harness route destination")?,
                 _ => return Err("invalid harness route destination".into()),
@@ -124,21 +138,28 @@ impl HarnessConfig {
                 path: route.path,
             });
         }
-        Ok(Self { program: input.program, routes })
+        Ok(Self {
+            program: input.program,
+            routes,
+        })
     }
 
     fn load_from(name: &str, config_home: &Path) -> Result<Option<Self>, String> {
         if !valid_name(name) {
             return Ok(None);
         }
-        let path = config_home.join("kepr").join("harnesses").join(format!("{name}.toml"));
+        let path = config_home
+            .join("kepr")
+            .join("harnesses")
+            .join(format!("{name}.toml"));
         let file = match std::fs::File::open(path) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(_) => return Err("harness configuration is unavailable".into()),
         };
         let mut bytes = Vec::new();
-        file.take(MAX_CONFIG_BYTES + 1).read_to_end(&mut bytes)
+        file.take(MAX_CONFIG_BYTES + 1)
+            .read_to_end(&mut bytes)
             .map_err(|_| "harness configuration is unreadable")?;
         if bytes.len() as u64 > MAX_CONFIG_BYTES {
             return Err("harness configuration is too large".into());
@@ -167,8 +188,14 @@ impl HarnessConfig {
         let mut env = Vec::with_capacity(self.routes.len() * 2);
         for route in &self.routes {
             creds.push((route.provider.as_str(), route.credential.as_str()));
-            env.push(EnvVar { name: &route.key_env, value: Value::RoutePlaceholder(&route.provider) });
-            env.push(EnvVar { name: &route.base_url_env, value: Value::BaseUrl(&route.provider, &route.path) });
+            env.push(EnvVar {
+                name: &route.key_env,
+                value: Value::RoutePlaceholder(&route.provider),
+            });
+            env.push(EnvVar {
+                name: &route.base_url_env,
+                value: Value::BaseUrl(&route.provider, &route.path),
+            });
         }
         Tables { creds, env }
     }

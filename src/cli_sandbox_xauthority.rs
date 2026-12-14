@@ -11,11 +11,18 @@ pub(super) fn load(path: &Path, number: &str) -> Result<Zeroizing<Vec<u8>>, Stri
     let file = super::open(path, libc::O_RDONLY | libc::O_NONBLOCK)?;
     let m = file.metadata().map_err(|_| ERROR)?;
     // SAFETY: geteuid cannot fail.
-    if !m.is_file() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o077 != 0 || m.nlink() != 1 || m.len() > 65536 {
+    if !m.is_file()
+        || m.uid() != unsafe { libc::geteuid() }
+        || m.mode() & 0o077 != 0
+        || m.nlink() != 1
+        || m.len() > 65536
+    {
         return Err(ERROR.into());
     }
     let mut bytes = Zeroizing::new(Vec::new());
-    file.take(65537).read_to_end(&mut bytes).map_err(|_| ERROR)?;
+    file.take(65537)
+        .read_to_end(&mut bytes)
+        .map_err(|_| ERROR)?;
     if bytes.len() > 65536 {
         return Err(ERROR.into());
     }
@@ -40,7 +47,11 @@ fn select(mut bytes: &[u8], number: &str) -> Result<Zeroizing<Vec<u8>>, &'static
         let display = field(&mut bytes).ok_or(ERROR)?;
         let protocol = field(&mut bytes).ok_or(ERROR)?;
         let cookie = field(&mut bytes).ok_or(ERROR)?;
-        if matches!(family, 256 | 65535) && display == number.as_bytes() && protocol == b"MIT-MAGIC-COOKIE-1" && cookie.len() == 16 {
+        if matches!(family, 256 | 65535)
+            && display == number.as_bytes()
+            && protocol == b"MIT-MAGIC-COOKIE-1"
+            && cookie.len() == 16
+        {
             if result.is_some() {
                 return Err("--display x11 found ambiguous authorization entries for DISPLAY");
             }
@@ -90,7 +101,11 @@ mod tests {
             assert!(select(&valid[..end], "0").is_err());
         }
         assert!(select(&[valid.clone(), valid].concat(), "0").is_err());
-        for bytes in [record(0, b"0", b"MIT-MAGIC-COOKIE-1", &[2; 16]), record(256, b"0", b"other", &[2; 16]), record(256, b"0", b"MIT-MAGIC-COOKIE-1", &[2; 15])] {
+        for bytes in [
+            record(0, b"0", b"MIT-MAGIC-COOKIE-1", &[2; 16]),
+            record(256, b"0", b"other", &[2; 16]),
+            record(256, b"0", b"MIT-MAGIC-COOKIE-1", &[2; 15]),
+        ] {
             assert!(select(&bytes, "0").is_err());
         }
     }

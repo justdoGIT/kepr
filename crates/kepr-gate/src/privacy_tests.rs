@@ -247,7 +247,8 @@ fn sec_007_disabled_filter_does_not_claim_privacy() {
 fn allow_all_forwards_every_request_without_inspection() {
     let filter = Filter::new(Some(Policy::default())).unwrap();
     assert!(!filter.enabled());
-    let body = br#"{"model":"test","unknown_field":{"anything":true},"input":"alice@example.invalid"}"#;
+    let body =
+        br#"{"model":"test","unknown_field":{"anything":true},"input":"alice@example.invalid"}"#;
     let (rewritten, count) = filter
         .prepare("/v1/responses", &mut parts(), body)
         .expect("no request field is blocked");

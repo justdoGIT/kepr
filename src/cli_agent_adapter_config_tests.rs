@@ -16,8 +16,12 @@ fn profile_supplies_gate_urls_and_placeholders_not_inherited_keys() {
     let config = HarnessConfig::parse(PROFILE).unwrap();
     let tables = config.tables();
     let adapter = config.adapter("example", &tables);
-    let routes = crate::cli_agent_run::routes_for(&adapter, &HashSet::from(["WORK_KEY".into()])).unwrap();
-    assert_eq!((routes[0].provider.as_str(), routes[0].cred.as_str()), ("openai", "WORK_KEY"));
+    let routes =
+        crate::cli_agent_run::routes_for(&adapter, &HashSet::from(["WORK_KEY".into()])).unwrap();
+    assert_eq!(
+        (routes[0].provider.as_str(), routes[0].cred.as_str()),
+        ("openai", "WORK_KEY")
+    );
     let env = crate::cli_agent_run::build_env(
         &adapter,
         7001,
@@ -25,17 +29,24 @@ fn profile_supplies_gate_urls_and_placeholders_not_inherited_keys() {
         [("EXAMPLE_API_KEY".into(), "synthetic-secret".into())].into_iter(),
     );
     assert!(env.contains(&("EXAMPLE_API_KEY".into(), "kepr-ph-test".into())));
-    assert!(env.contains(&("EXAMPLE_BASE_URL".into(), "http://127.0.0.1:7001/openai/v1".into())));
+    assert!(env.contains(&(
+        "EXAMPLE_BASE_URL".into(),
+        "http://127.0.0.1:7001/openai/v1".into()
+    )));
     assert!(!env.iter().any(|(_, value)| value == "synthetic-secret"));
     assert!(crate::cli_agent_run::routes_for(&adapter, &HashSet::new()).is_err());
 }
 
 #[test]
 fn custom_host_uses_exact_destination_bound_gate_route() {
-    let config = HarnessConfig::parse(&PROFILE.replace("provider = \"openai\"", "host = \"api.example.com\"")).unwrap();
+    let config = HarnessConfig::parse(
+        &PROFILE.replace("provider = \"openai\"", "host = \"api.example.com\""),
+    )
+    .unwrap();
     let tables = config.tables();
     let adapter = config.adapter("example", &tables);
-    let routes = crate::cli_agent_run::routes_for(&adapter, &HashSet::from(["WORK_KEY".into()])).unwrap();
+    let routes =
+        crate::cli_agent_run::routes_for(&adapter, &HashSet::from(["WORK_KEY".into()])).unwrap();
     assert_eq!(routes[0].provider, "https+api.example.com+WORK_KEY");
     assert!(kepr_core::gate_protocol::validate_routes(&routes).is_ok());
 }
@@ -58,10 +69,16 @@ fn profiles_cannot_override_runtime_controls_or_cross_gate_routes() {
         PROFILE.replace("example-agent", "../example-agent"),
         PROFILE.replace("example-agent", "codex"),
         PROFILE.replace("example-agent", "omp"),
-        PROFILE.replace("provider = \"openai\"", "host = \"https://api.example.com\""),
+        PROFILE.replace(
+            "provider = \"openai\"",
+            "host = \"https://api.example.com\"",
+        ),
         PROFILE.replace("provider = \"openai\"", "host = \"github.com\""),
         PROFILE.replace("provider = \"openai\"", "provider = \"unknown\""),
-        PROFILE.replace("credential = \"WORK_KEY\"", "credential = \"WORK_KEY\"\ntoken = \"not-a-key\""),
+        PROFILE.replace(
+            "credential = \"WORK_KEY\"",
+            "credential = \"WORK_KEY\"\ntoken = \"not-a-key\"",
+        ),
     ] {
         assert!(HarnessConfig::parse(&bad).is_err());
     }
@@ -70,9 +87,10 @@ fn profiles_cannot_override_runtime_controls_or_cross_gate_routes() {
 #[test]
 fn duplicate_provider_is_rejected() {
     let duplicate = format!("{PROFILE}\n[[routes]]\nprovider = \"openai\"\ncredential = \"OTHER_KEY\"\nkey_env = \"OTHER_API_KEY\"\nbase_url_env = \"OTHER_BASE_URL\"\n");
-    assert!(matches!(HarnessConfig::parse(&duplicate), Err(error) if error == "duplicate harness route destination"));
+    assert!(
+        matches!(HarnessConfig::parse(&duplicate), Err(error) if error == "duplicate harness route destination")
+    );
 }
-
 
 #[test]
 fn shared_credential_uses_the_placeholder_for_each_destination() {
@@ -94,9 +112,23 @@ fn config_loading_rejects_path_traversal_and_oversized_files() {
     let profiles = dir.path().join("kepr/harnesses");
     std::fs::create_dir_all(&profiles).unwrap();
     std::fs::write(profiles.join("example.toml"), PROFILE).unwrap();
-    assert_eq!(HarnessConfig::load_from("example", dir.path()).unwrap().unwrap().program(), "example-agent");
-    assert!(HarnessConfig::load_from("../example", dir.path()).unwrap().is_none());
-    assert!(HarnessConfig::load_from("missing", dir.path()).unwrap().is_none());
-    std::fs::write(profiles.join("large.toml"), vec![b' '; MAX_CONFIG_BYTES as usize + 1]).unwrap();
+    assert_eq!(
+        HarnessConfig::load_from("example", dir.path())
+            .unwrap()
+            .unwrap()
+            .program(),
+        "example-agent"
+    );
+    assert!(HarnessConfig::load_from("../example", dir.path())
+        .unwrap()
+        .is_none());
+    assert!(HarnessConfig::load_from("missing", dir.path())
+        .unwrap()
+        .is_none());
+    std::fs::write(
+        profiles.join("large.toml"),
+        vec![b' '; MAX_CONFIG_BYTES as usize + 1],
+    )
+    .unwrap();
     assert!(HarnessConfig::load_from("large", dir.path()).is_err());
 }

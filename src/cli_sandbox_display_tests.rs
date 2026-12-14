@@ -21,12 +21,24 @@ fn wayland_relative_and_absolute_paths_import_only_the_selected_endpoint() {
     let _bus = UnixListener::bind(runtime.path().join("bus")).unwrap();
     for name in ["wayland-7".into(), socket.display().to_string()] {
         let display = Display::prepare("wayland", inputs(runtime.path(), &name), &[], &[]).unwrap();
-        let mut env = VARIABLES.iter().map(|key| (key.to_string(), "untrusted".into())).collect();
+        let mut env = VARIABLES
+            .iter()
+            .map(|key| (key.to_string(), "untrusted".into()))
+            .collect();
         display.environment(&mut env);
         assert!(env.contains(&("WAYLAND_DISPLAY".into(), "wayland-0".into())));
         assert!(env.contains(&("XDG_SESSION_TYPE".into(), "wayland".into())));
-        assert!(env.contains(&("XDG_RUNTIME_DIR".into(), display.runtime.display().to_string())));
-        assert!(!env.iter().any(|(k, v)| ["DISPLAY", "WAYLAND_SOCKET", "XAUTHORITY"].contains(&k.as_str()) || v == "untrusted" || v == &runtime.path().display().to_string()));
+        assert!(env.contains(&(
+            "XDG_RUNTIME_DIR".into(),
+            display.runtime.display().to_string()
+        )));
+        assert!(!env
+            .iter()
+            .any(
+                |(k, v)| ["DISPLAY", "WAYLAND_SOCKET", "XAUTHORITY"].contains(&k.as_str())
+                    || v == "untrusted"
+                    || v == &runtime.path().display().to_string()
+            ));
         assert!(display.endpoint.local().is_ok());
     }
 }
@@ -36,21 +48,59 @@ fn invalid_wayland_paths_permissions_and_hidden_services_are_refused() {
     let runtime = tempfile::tempdir().unwrap();
     let socket = runtime.path().join("wayland-7");
     let _listener = UnixListener::bind(&socket).unwrap();
-    for value in ["", "..", "../wayland-7", "wayland-7/..", "wayland-7/nested", "bus", "wayland-", "wayland-a", "/wayland-7", "wayland-7\0"] {
-        assert!(Display::prepare("wayland", inputs(runtime.path(), value), &[], &[]).is_err(), "{value:?}");
+    for value in [
+        "",
+        "..",
+        "../wayland-7",
+        "wayland-7/..",
+        "wayland-7/nested",
+        "bus",
+        "wayland-",
+        "wayland-a",
+        "/wayland-7",
+        "wayland-7\0",
+    ] {
+        assert!(
+            Display::prepare("wayland", inputs(runtime.path(), value), &[], &[]).is_err(),
+            "{value:?}"
+        );
     }
     assert!(Display::prepare("wayland", inputs(runtime.path(), "wayland-8"), &[], &[]).is_err());
-    assert!(Display::prepare("wayland", inputs(runtime.path(), "wayland-7"), &[runtime.path().to_path_buf()], &[]).is_err());
-    assert!(Display::prepare("wayland", inputs(runtime.path(), "wayland-7"), &[], std::slice::from_ref(&socket)).is_err());
+    assert!(Display::prepare(
+        "wayland",
+        inputs(runtime.path(), "wayland-7"),
+        &[runtime.path().to_path_buf()],
+        &[]
+    )
+    .is_err());
+    assert!(Display::prepare(
+        "wayland",
+        inputs(runtime.path(), "wayland-7"),
+        &[],
+        std::slice::from_ref(&socket)
+    )
+    .is_err());
     std::fs::write(runtime.path().join("wayland-8"), b"not a socket").unwrap();
     assert!(Display::prepare("wayland", inputs(runtime.path(), "wayland-8"), &[], &[]).is_err());
     symlink(&socket, runtime.path().join("wayland-9")).unwrap();
     assert!(Display::prepare("wayland", inputs(runtime.path(), "wayland-9"), &[], &[]).is_err());
     symlink(runtime.path(), runtime.path().join("linked-runtime")).unwrap();
-    assert!(Display::prepare("wayland", inputs(&runtime.path().join("linked-runtime"), "wayland-7"), &[], &[]).is_err());
+    assert!(Display::prepare(
+        "wayland",
+        inputs(&runtime.path().join("linked-runtime"), "wayland-7"),
+        &[],
+        &[]
+    )
+    .is_err());
     std::fs::set_permissions(runtime.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
     assert!(Display::prepare("wayland", inputs(runtime.path(), "wayland-7"), &[], &[]).is_err());
-    assert!(Display::prepare("wayland", inputs(Path::new("relative"), "wayland-7"), &[], &[]).is_err());
+    assert!(Display::prepare(
+        "wayland",
+        inputs(Path::new("relative"), "wayland-7"),
+        &[],
+        &[]
+    )
+    .is_err());
     let mut input = inputs(runtime.path(), "wayland-7");
     input.runtime = None;
     assert!(Display::prepare("wayland", input, &[], &[]).is_err());
@@ -61,7 +111,8 @@ fn replaced_socket_identity_is_not_forwarded() {
     let runtime = tempfile::tempdir().unwrap();
     let socket = runtime.path().join("wayland-0");
     let first = UnixListener::bind(&socket).unwrap();
-    let display = Display::prepare("wayland", inputs(runtime.path(), "wayland-0"), &[], &[]).unwrap();
+    let display =
+        Display::prepare("wayland", inputs(runtime.path(), "wayland-0"), &[], &[]).unwrap();
     drop(first);
     std::fs::remove_file(&socket).unwrap();
     let _replacement = UnixListener::bind(&socket).unwrap();
@@ -70,17 +121,48 @@ fn replaced_socket_identity_is_not_forwarded() {
 
 #[test]
 fn x11_accepts_only_local_numeric_displays() {
-    for (value, expected, socket) in [(":0", ":0", "X0"), (":12.1", ":12.1", "X12"), ("unix:9.0", ":9.0", "X9"), (":0002", ":2", "X2")] {
-        assert_eq!(x11(value).unwrap(), (expected.into(), PathBuf::from("/tmp/.X11-unix").join(socket)));
+    for (value, expected, socket) in [
+        (":0", ":0", "X0"),
+        (":12.1", ":12.1", "X12"),
+        ("unix:9.0", ":9.0", "X9"),
+        (":0002", ":2", "X2"),
+    ] {
+        assert_eq!(
+            x11(value).unwrap(),
+            (
+                expected.into(),
+                PathBuf::from("/tmp/.X11-unix").join(socket)
+            )
+        );
     }
-    for value in ["", ":", ":-1", ":1.", ":1.2.3", ":65536", ":1.65536", ":/tmp/socket", "unix:../bus", "host:0", "localhost:10.0", "tcp/host:0", "unix:@socket", ":0\0"] {
+    for value in [
+        "",
+        ":",
+        ":-1",
+        ":1.",
+        ":1.2.3",
+        ":65536",
+        ":1.65536",
+        ":/tmp/socket",
+        "unix:../bus",
+        "host:0",
+        "localhost:10.0",
+        "tcp/host:0",
+        "unix:@socket",
+        ":0\0",
+    ] {
         assert!(x11(value).is_err(), "{value:?}");
     }
 }
 
 fn authorization(number: &[u8]) -> Vec<u8> {
     let mut bytes = 256u16.to_be_bytes().to_vec();
-    for value in [b"test-host".as_slice(), number, b"MIT-MAGIC-COOKIE-1", &[7; 16]] {
+    for value in [
+        b"test-host".as_slice(),
+        number,
+        b"MIT-MAGIC-COOKIE-1",
+        &[7; 16],
+    ] {
         bytes.extend_from_slice(&(value.len() as u16).to_be_bytes());
         bytes.extend_from_slice(value);
     }
@@ -173,9 +255,26 @@ fn run_socket_fixture(backend: &str) -> ! {
     input.x11 = Some(":66".into());
     input.authority = Some(auth);
     let display = Display::prepare(backend, input, &hidden, std::slice::from_ref(&bus)).unwrap();
-    let mut env = vec![("KEPR_TEST_DISPLAY_CLIENT".into(), backend.into()), ("KEPR_TEST_BLOCKED".into(), blocked.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(":"))];
+    let mut env = vec![
+        ("KEPR_TEST_DISPLAY_CLIENT".into(), backend.into()),
+        (
+            "KEPR_TEST_BLOCKED".into(),
+            blocked
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(":"),
+        ),
+    ];
     display.environment(&mut env);
-    let argv = ["/proc/self/exe", "--exact", "cli_agent_sandbox::display::tests::socket_client", "--ignored", "--nocapture"].map(str::to_owned);
+    let argv = [
+        "/proc/self/exe",
+        "--exact",
+        "cli_agent_sandbox::display::tests::socket_client",
+        "--ignored",
+        "--nocapture",
+    ]
+    .map(str::to_owned);
     let mut plan = crate::cli_agent_sandbox::Plan::new(&argv, env, 0, true).unwrap();
     plan.hide.extend(hidden.iter().map(|p| cpath(p).unwrap()));
     plan.hide_files.push(cpath(&bus).unwrap());
@@ -215,7 +314,10 @@ fn socket_client() {
     let backend = std::env::var("KEPR_TEST_DISPLAY_CLIENT").unwrap();
     let runtime = PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap());
     assert_ne!(runtime, Path::new("/tmp/display-fixture"));
-    let entries: Vec<_> = std::fs::read_dir(&runtime).unwrap().map(|e| e.unwrap().file_name()).collect();
+    let entries: Vec<_> = std::fs::read_dir(&runtime)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
     let target = if backend == "x11" {
         assert_eq!(std::env::var("DISPLAY").unwrap(), ":66");
         assert!(std::env::var_os("WAYLAND_DISPLAY").is_none());
@@ -223,7 +325,13 @@ fn socket_client() {
         let auth = PathBuf::from(std::env::var_os("XAUTHORITY").unwrap());
         assert_eq!(auth, runtime.join("Xauthority"));
         assert!(xauthority::load(&auth, "66").is_ok());
-        assert_eq!(std::fs::read_dir("/tmp/.X11-unix").unwrap().map(|e| e.unwrap().file_name()).collect::<Vec<_>>(), [std::ffi::OsString::from("X66")]);
+        assert_eq!(
+            std::fs::read_dir("/tmp/.X11-unix")
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect::<Vec<_>>(),
+            [std::ffi::OsString::from("X66")]
+        );
         PathBuf::from("/tmp/.X11-unix/X66")
     } else {
         assert!(std::env::var_os("DISPLAY").is_none());
@@ -232,7 +340,10 @@ fn socket_client() {
         runtime.join(std::env::var("WAYLAND_DISPLAY").unwrap())
     };
     for path in std::env::var("KEPR_TEST_BLOCKED").unwrap().split(':') {
-        assert!(UnixStream::connect(path).is_err(), "runtime service must remain blocked");
+        assert!(
+            UnixStream::connect(path).is_err(),
+            "runtime service must remain blocked"
+        );
     }
     let mut stream = UnixStream::connect(target).unwrap();
     stream.write_all(b"read").unwrap();

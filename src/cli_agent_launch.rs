@@ -24,8 +24,10 @@ fn inherited_allowed(harness: &str, key: &str) -> bool {
     RUNTIME_VARS.contains(&key)
         || matches!(
             (harness, key),
-            ("codex", "CODEX_HOME") | ("omp", "PI_CODING_AGENT_DIR")
-                | ("claude", "CLAUDE_CONFIG_DIR") | ("gemini", "GEMINI_CLI_HOME")
+            ("codex", "CODEX_HOME")
+                | ("omp", "PI_CODING_AGENT_DIR")
+                | ("claude", "CLAUDE_CONFIG_DIR")
+                | ("gemini", "GEMINI_CLI_HOME")
         )
 }
 
