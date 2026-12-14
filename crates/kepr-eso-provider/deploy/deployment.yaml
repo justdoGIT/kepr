@@ -22,6 +22,8 @@ spec:
             - containerPort: 8080
               name: http
           env:
+            - name: KEPR_SYSTEM_MODE
+              value: "1"
             - name: KEPR_ESO_LISTEN
               value: "0.0.0.0:8080"
             - name: KEPR_ESO_AUTH_TOKEN

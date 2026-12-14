@@ -16,7 +16,7 @@
 //
 // This does not weaken tamper evidence against anyone who can write the
 // log: the chain is unkeyed, so such a writer can rebuild it whole (see
-// the anchors, T13.22). `kepr audit-verify` always checks the full file.
+// the anchors, T13.22). `kepr audit verify` always checks the full file.
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -57,7 +57,7 @@ fn fresh(stamp: u64, now: u64) -> bool {
 /// Longest log line looked at when confirming a checkpoint.
 const MAX_LINE: u64 = 64 * 1024;
 
-fn path_for(chain: &Path) -> PathBuf {
+pub(crate) fn path_for(chain: &Path) -> PathBuf {
     let mut p = chain.as_os_str().to_owned();
     p.push(".ckpt");
     PathBuf::from(p)
@@ -111,8 +111,11 @@ fn confirm(chain: &Path, c: &Checkpoint) -> bool {
     if start == 0 && from > 0 {
         return false; // the line is longer than the window
     }
-    serde_json::from_slice::<ChainEntry>(&buf[start..])
-        .is_ok_and(|e| e.seq == c.entries && e.hash == c.hash)
+    serde_json::from_slice::<ChainEntry>(&buf[start..]).is_ok_and(|entry| {
+        entry.seq == c.entries
+            && entry.hash == c.hash
+            && entry.computed_hash().is_ok_and(|hash| hash == c.hash)
+    })
 }
 
 /// Record the head just verified. `resumed` is the checkpoint the walk
@@ -221,16 +224,11 @@ mod tests {
         AuditChain::open(r.clone()).unwrap();
         let text = std::fs::read_to_string(&r).unwrap().replace("K5", "KX");
         std::fs::write(&r, text).unwrap();
-        // The checkpoint names the entry's seq and hash, which still match:
-        // start-up skips the prefix; the full walk is what finds the edit.
         assert!(
-            AuditChain::verify(&r).is_err(),
-            "the full walk finds the edit"
+            usable(&r).is_none(),
+            "the boundary entry's hash no longer verifies"
         );
-        assert!(
-            AuditChain::open(r).is_ok(),
-            "start-up trusts its checkpoint"
-        );
+        assert!(AuditChain::open(r).unwrap_err().contains("hash mismatch"));
     }
 
     fn stamp(p: &Path, unix: u64) {

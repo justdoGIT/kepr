@@ -12,14 +12,15 @@ use super::ss::{
 use super::{import, takeover, takeover_files};
 use crate::{cli_mode, cli_ui};
 
-const USAGE: &str = "\
+pub const USAGE: &str = "\
 usage: kepr secret-service run [--replace]
        kepr secret-service status
        kepr secret-service takeover [--now] [--no-import]
        kepr secret-service restore
        kepr secret-service import [--dry-run] [--overwrite]
        kepr secret-service log [-n N]
-       kepr secret-service policy [check EXE [read|write|search]]";
+       kepr secret-service policy
+       kepr secret-service policy-check EXE [read|write|search]";
 
 fn say(m: &str) {
     if !cli_mode::json_mode() {
@@ -47,7 +48,7 @@ pub fn cmd(args: &[&str]) -> Response {
         ["restore"] => takeover::restore(),
         ["import", rest @ ..] => import::cmd(rest),
         ["log", rest @ ..] => log(rest),
-        ["policy", rest @ ..] => policy(rest),
+        ["policy" | "policy-check", ..] => policy(args),
         _ => Response::fail(USAGE),
     }
 }
@@ -111,7 +112,7 @@ fn policy(args: &[&str]) -> Response {
         Err(e) => return Response::fail(e),
     };
     match args {
-        [] => {
+        ["policy"] => {
             say(&format!("policy file: {}", path.display()));
             if path.exists() {
                 println!("{}", std::fs::read_to_string(&path).unwrap_or_default());
@@ -120,7 +121,7 @@ fn policy(args: &[&str]) -> Response {
             }
             Response::Pong
         }
-        ["check", exe, rest @ ..] => {
+        ["policy", "check", exe, rest @ ..] | ["policy-check", exe, rest @ ..] => {
             let op = match rest {
                 [] | ["read"] => Op::Read,
                 ["write"] => Op::Write,

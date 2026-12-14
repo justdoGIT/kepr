@@ -396,7 +396,7 @@ pub fn cmd_check(a: &Args) -> Response {
     resp
 }
 
-/// `kepr audit-verify` — verify the hash-chained audit log (Phase 2 δ.3).
+/// Verify the hash-chained audit log for `kepr audit verify` and `kepr audit-verify`.
 pub fn cmd_audit_verify(a: &Args) -> Response {
     let resp = dispatch(a, &Request::AuditVerify);
     if a.json {

@@ -19,9 +19,13 @@ use kepr_core::protocol::{Request, Response};
 use crate::cli_extra::{flag as value, positionals as positional};
 use crate::{cli_mode, cli_ui, client};
 
-const USAGE: &str =
-    "usage: kepr share key | send NAME --to KEY|CONTACT [--ttl SECS] [-o FILE] [--qr] \
-                     [--view-window 5m] | receive [FILE] [--as NAME] | contact … | report";
+pub const USAGE: &str = "usage: kepr share key
+       kepr share send NAME --to KEY|CONTACT [--ttl SECS] [-o FILE] [--qr] [--view-window 5m]
+       kepr share send NAME --once [--ttl 1h] [--relay URL | -o FILE] [--qr] [--self-destruct]
+       kepr share receive [FILE] [--as NAME]
+       kepr share open LINK [--from FILE] [--as KEY]
+       kepr share check | share report
+       kepr share contact-add NAME KEY | share contact-ls | share contact-rm NAME";
 
 fn send(req: &Request) -> Response {
     client::send_request(req).unwrap_or_else(Response::fail)

@@ -139,7 +139,7 @@ action = "allow"
 * A broken file refuses everything, with the reason on stderr. `SIGHUP` (or
   `systemctl --user reload kepr-secret-service.service`) re-reads it.
 * Check a rule without waiting for a program:
-  `kepr secret-service policy check /usr/bin/secret-tool read`.
+  `kepr secret-service policy-check /usr/bin/secret-tool read`.
 
 Flatpak apps do not talk to the Secret Service themselves: the desktop
 portal fetches a per-app secret from it, so the caller the policy sees is the

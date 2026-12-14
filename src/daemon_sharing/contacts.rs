@@ -1,7 +1,7 @@
 // daemon_sharing/contacts.rs — T11.15 pinned share contacts.
 //
-//   kepr share contact add NAME KEY   pin KEY (kepr-pk2-… / kepr-pub1-…)
-//   kepr share contact ls | rm NAME
+//   kepr share contact-add NAME KEY   pin KEY (kepr-pk2-… / kepr-pub1-…)
+//   kepr share contact-ls | contact-rm NAME
 //   kepr share send CRED --to NAME    encrypts to the pinned key
 //
 // A name is pinned to one key: adding the same name with another key is
@@ -122,7 +122,7 @@ pub(crate) fn resolve(uid: u32, to: &str) -> Result<(Recipient, String), String>
     let c = b.get(to).ok_or_else(|| {
         format!(
             "no pinned contact named {}: pin their key first \
-             (kepr share contact add NAME KEY)",
+             (kepr share contact-add NAME KEY)",
             to.trim()
         )
     })?;

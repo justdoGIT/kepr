@@ -104,7 +104,29 @@ pub fn canonical_args_digest(tool: &str, destination: &str, action: &str, args: 
     ])
 }
 
-/// Stable intent identifier for one session/tool/argument tuple.
+/// Digest of the HTTP request metadata and any body available before forwarding.
+pub fn http_args_digest(
+    route: &str,
+    destination: &str,
+    method: &str,
+    path: &str,
+    query: Option<&str>,
+    body: Option<&[u8]>,
+) -> String {
+    digest_parts(&[
+        b"http",
+        route.as_bytes(),
+        destination.as_bytes(),
+        method.as_bytes(),
+        path.as_bytes(),
+        &[u8::from(query.is_some()), u8::from(body.is_some())],
+        query.unwrap_or_default().as_bytes(),
+        body.unwrap_or_default(),
+    ])
+}
+
+/// Stable identifier for one attempt. Use a fresh nonce for each attempt,
+/// including requests with identical arguments in the same session.
 pub fn intent_id(session: &str, tool: &str, canonical_args_digest: &str, nonce: &str) -> String {
     digest_parts(&[
         session.as_bytes(),
@@ -342,5 +364,32 @@ mod tests {
             intent_id("session", "db_query", &one, "nonce"),
             intent_id("session", "db_query", &two, "nonce")
         );
+        assert_ne!(
+            intent_id("session", "db_query", &one, "nonce"),
+            intent_id("session", "db_query", &one, "other-attempt")
+        );
+    }
+
+    #[test]
+    fn http_digest_binds_route_method_query_and_available_body() {
+        let digest = |route, method, query, body: Option<&[u8]>| {
+            http_args_digest(
+                route,
+                "api.example.test",
+                method,
+                "/v1/messages",
+                query,
+                body,
+            )
+        };
+        let original = digest("route-one", "GET", Some("page=1"), Some(b""));
+        for changed in [
+            digest("route-two", "GET", Some("page=1"), Some(b"")),
+            digest("route-one", "HEAD", Some("page=1"), Some(b"")),
+            digest("route-one", "GET", Some("page=2"), Some(b"")),
+            digest("route-one", "GET", Some("page=1"), None),
+        ] {
+            assert_ne!(original, changed);
+        }
     }
 }

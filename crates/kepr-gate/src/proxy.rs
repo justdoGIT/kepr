@@ -263,16 +263,9 @@ async fn proxy_request_to_with_slot(
             return Ok(log.reply(r, bytes.len(), Some("privacy")));
         }
     };
-    let intent = match crate::journal::record_decision(&log, &bytes) {
+    let intent = match log.decision(parts.uri.query(), Some(&bytes)) {
         Ok(intent) => intent,
-        Err(_) => {
-            let r = kepr_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "kepr_blocked",
-                "durable request decision unavailable",
-            );
-            return Ok(log.reply(r, bytes.len(), Some("decision")));
-        }
+        Err(r) => return Ok(*r),
     };
 
     let conn = state.recorder.http_request(pname, &method, rest, &bytes);
@@ -474,7 +467,23 @@ mod tests {
         recorder: Arc<crate::recording::Recorder>,
         journal: Arc<crate::journal::Queue>,
     ) -> String {
-        let cache = Arc::new(Cache::new(Box::new(Fixed), DEFAULT_TTL));
+        serve_test_gate(
+            upstream,
+            limits,
+            recorder,
+            journal,
+            Cache::new(Box::new(Fixed), DEFAULT_TTL),
+        )
+        .await
+    }
+
+    async fn serve_test_gate(
+        upstream: String,
+        limits: kepr_core::gate_protocol::GateLimits,
+        recorder: Arc<crate::recording::Recorder>,
+        journal: Arc<crate::journal::Queue>,
+        cache: Cache,
+    ) -> String {
         let mut routes = HashMap::new();
         routes.insert(
             "anthropic".to_string(),
@@ -490,10 +499,15 @@ mod tests {
                 slot: 0,
             },
         );
-        let mut state = State::new(SID.into(), SplitKey::new(&KEY).unwrap(), routes, cache)
-            .with_test_upstream(upstream)
-            .with_limits(limits)
-            .with_recorder(recorder);
+        let mut state = State::new(
+            SID.into(),
+            SplitKey::new(&KEY).unwrap(),
+            routes,
+            Arc::new(cache),
+        )
+        .with_test_upstream(upstream)
+        .with_limits(limits)
+        .with_recorder(recorder);
         state.journal = journal;
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = format!("http://{}", l.local_addr().unwrap());
@@ -1160,13 +1174,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn provider_refuses_to_send_without_durable_decision() {
+        let (up, mut seen) = response_sequence(vec![(StatusCode::OK, "ok".into())]).await;
+        let cache = Cache::new(Box::new(Fixed), DEFAULT_TTL).with_durable_decisions();
+        let gate = serve_test_gate(
+            up,
+            Default::default(),
+            Arc::new(crate::recording::Recorder::new(false)),
+            Arc::default(),
+            cache,
+        )
+        .await;
+        let response = send_responses(&gate, response_history()).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(seen.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn resource_mismatch_retries_once_with_complete_items() {
+        use kepr_core::gate_journal::{DecisionRecord, ResultOutcome, ResultRecord};
+        use std::sync::Mutex;
+
+        struct Audited(Arc<Mutex<Vec<String>>>);
+        impl Resolve for Audited {
+            fn generation(&self) -> Result<u64, String> {
+                Fixed.generation()
+            }
+            fn resolve(
+                &self,
+                name: &str,
+                host: &str,
+                port: u16,
+            ) -> Result<(ZeroString, Inject), String> {
+                Fixed.resolve(name, host, port)
+            }
+            fn decision(&self, record: DecisionRecord) -> Result<(), String> {
+                self.0.lock().unwrap().push(record.intent_id);
+                Ok(())
+            }
+            fn result(&self, record: ResultRecord) -> Result<(), String> {
+                assert_eq!(record.outcome, ResultOutcome::Ok);
+                self.0.lock().unwrap().push(record.intent_id);
+                Ok(())
+            }
+        }
+
         let (up, mut seen) = response_sequence(vec![
             (StatusCode::BAD_REQUEST, resource_error()),
             (StatusCode::OK, "ok".into()),
         ])
         .await;
-        let gate = start_gate(up).await;
+        let records = Arc::new(Mutex::new(Vec::new()));
+        let cache =
+            Cache::new(Box::new(Audited(records.clone())), DEFAULT_TTL).with_durable_decisions();
+        let gate = serve_test_gate(
+            up,
+            Default::default(),
+            Arc::new(crate::recording::Recorder::new(false)),
+            Arc::default(),
+            cache,
+        )
+        .await;
         let response = send_responses(&gate, response_history()).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()["x-kepr-responses-retry"], "item-ids");
@@ -1181,6 +1249,9 @@ mod tests {
         assert_eq!(second["input"][2]["call_id"], "call_saved");
         assert_eq!(second["input"][3]["output"], "full result");
         assert!(seen.try_recv().is_err());
+        let records = records.lock().unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0], records[1]);
     }
 
     #[tokio::test]

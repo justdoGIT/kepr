@@ -77,8 +77,23 @@ journalctl -t kepr-daemon -f
 The hash chain is not an ordinary disposable log. Exclude `audit.log` and its
 checkpoint from generic log trimming, `copytruncate`, and independent rotation.
 Keep consistent backups of the complete chain and publish audit anchors to a
-separately controlled destination. `kepr audit-verify` checks the complete chain;
-a cached startup checkpoint is not a replacement for that check.
+separately controlled destination. `kepr audit verify` checks the complete
+committed chain. Startup can resume from a validated checkpoint and walks the
+complete log periodically. Set `KEPR_AUDIT_FULL_VERIFY=1` for a full walk on
+startup.
+
+The daemon leaves unreadable or unfamiliar credential files in place on restart.
+Back up the store before investigating failures with `kepr doctor --verify`.
+Keep the `agent-decisions` directory with the audit backups. Gate decisions and
+results are retained across restarts. An unfinished decision gets an `unknown`
+result on restart. Monitor free space as the history grows.
+
+The daemon syncs each completed entry. If a write is interrupted, the daemon
+preserves the incomplete bytes in a private `audit.log.torn-*` file before
+repairing the log. Include these files in incident backups. An append failure
+emits `AUDIT_CHAIN_APPEND_FAILED` to the service log. Credential requests can
+continue while the chain is unavailable, and Kepr still sends the event to the
+system journal or service stderr.
 
 An initial sequence other than 1 means the prefix is missing. Do not renumber
 records, edit hashes, fabricate a checkpoint, or accept that suffix as a complete

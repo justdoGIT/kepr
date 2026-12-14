@@ -9,12 +9,12 @@ use std::time::{Duration, Instant};
 
 use hyper::{Response, StatusCode};
 use kepr_core::gate_journal::{
-    canonical_args_digest, intent_id, DecisionRecord, JournalEntry, ResultOutcome, ResultRecord,
-    MAX_BATCH,
+    canonical_args_digest, http_args_digest, intent_id, DecisionRecord, JournalEntry,
+    ResultOutcome, ResultRecord, MAX_BATCH,
 };
 use kepr_core::generate::ZeroString;
 
-use crate::proxy::{Body, State};
+use crate::proxy::{kepr_error, Body, State};
 use crate::vault::Cache;
 
 /// Entries kept for the daemon at most; beyond it new ones are dropped
@@ -76,15 +76,22 @@ fn action(method: &str) -> &'static str {
 }
 
 /// Persist the metadata for a request before any upstream bytes are sent.
-/// The body is hashed only; it is never placed in the journal.
-pub fn record_decision(log: &Log<'_>, body: &[u8]) -> Result<String, String> {
+/// Query and body bytes are only hashed. A streaming body is unavailable.
+fn record_decision(
+    log: &Log<'_>,
+    query: Option<&str>,
+    body: Option<&[u8]>,
+) -> Result<String, String> {
     let action = action(log.method);
-    let mut args = Vec::with_capacity(log.path.len() + body.len() + 1);
-    args.extend_from_slice(log.path.as_bytes());
-    args.push(0);
-    args.extend_from_slice(body);
-    let digest = canonical_args_digest(log.provider, log.host, action, &args);
-    let intent = intent_id(&log.state.session_id, log.provider, &digest, "");
+    let mut nonce = [0u8; 16];
+    getrandom::fill(&mut nonce).map_err(|_| "decision nonce unavailable")?;
+    let digest = http_args_digest(log.provider, log.host, log.method, log.path, query, body);
+    let intent = intent_id(
+        &log.state.session_id,
+        log.provider,
+        &digest,
+        &hex::encode(nonce),
+    );
     log.state.cache.decision(DecisionRecord {
         session: log.state.session_id.clone(),
         intent_id: intent.clone(),
@@ -101,9 +108,9 @@ pub fn record_decision(log: &Log<'_>, body: &[u8]) -> Result<String, String> {
     Ok(intent)
 }
 
-/// Persist the outcome without exposing the response body. A result failure
-/// is returned to the caller so a future caller can choose an explicit
-/// unknown outcome rather than silently treating the action as recorded.
+/// Persist the outcome without exposing the response body. If the daemon
+/// cannot confirm it, report the missing acknowledgement and leave the
+/// ledger to reconcile any pending attempt as unknown on restart.
 pub fn record_result(
     state: &State,
     intent_id: &str,
@@ -122,11 +129,15 @@ pub fn record_result(
         label,
         format!("{status}:{bytes}").as_bytes(),
     );
-    state.cache.result(ResultRecord {
+    let result = state.cache.result(ResultRecord {
         intent_id: intent_id.to_string(),
         outcome,
         digest,
-    })
+    });
+    if result.is_err() {
+        eprintln!("[kepr-gate] outcome acknowledgement missing for intent {intent_id}");
+    }
+    result
 }
 
 pub fn format(e: &JournalEntry) -> String {
@@ -208,6 +219,21 @@ pub(crate) struct Log<'a> {
 }
 
 impl Log<'_> {
+    pub fn decision(
+        &self,
+        query: Option<&str>,
+        body: Option<&[u8]>,
+    ) -> Result<String, Box<Response<Body>>> {
+        record_decision(self, query, body).map_err(|_| {
+            let r = kepr_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "kepr_blocked",
+                "durable request decision unavailable",
+            );
+            Box::new(self.reply(r, body.map_or(0, <[u8]>::len), Some("decision")))
+        })
+    }
+
     /// The line now, to journal later (T9.07: when a metered response's
     /// tokens are known).
     pub fn line(
@@ -343,22 +369,68 @@ mod tests {
         assert!(q.pending.lock().unwrap().is_empty());
     }
     #[test]
-    fn durable_decision_refusal_is_returned_before_forwarding() {
-        let got = Arc::new(Mutex::new(Vec::new()));
-        let cache = Cache::new(Box::new(Sink(got, true)), DEFAULT_TTL).with_durable_decisions();
-        let record = DecisionRecord {
-            session: "session".into(),
-            intent_id: "intent".into(),
-            actor_ref: "actor".into(),
-            tenant: "tenant".into(),
-            policy_version: "v1".into(),
-            sensitivity: "private".into(),
-            destination: "api.example.test".into(),
-            action: "write".into(),
-            decision: "allow".into(),
-            approval_ref: None,
-            expiry: None,
+    fn identical_requests_have_distinct_persisted_attempts() {
+        use std::collections::HashSet;
+        use std::sync::Barrier;
+
+        #[derive(Default)]
+        struct AttemptSink {
+            decisions: Mutex<HashSet<String>>,
+            results: Mutex<HashSet<String>>,
+        }
+        impl Resolve for Arc<AttemptSink> {
+            fn generation(&self) -> Result<u64, String> {
+                Ok(1)
+            }
+            fn resolve(&self, _: &str, _: &str, _: u16) -> Result<(ZeroString, Inject), String> {
+                Err("none".into())
+            }
+            fn decision(&self, record: DecisionRecord) -> Result<(), String> {
+                assert!(self.decisions.lock().unwrap().insert(record.intent_id));
+                Ok(())
+            }
+            fn result(&self, record: ResultRecord) -> Result<(), String> {
+                assert!(self.decisions.lock().unwrap().contains(&record.intent_id));
+                assert!(self.results.lock().unwrap().insert(record.intent_id));
+                Ok(())
+            }
+        }
+
+        let sink = Arc::new(AttemptSink::default());
+        let cache = Cache::new(Box::new(sink.clone()), DEFAULT_TTL).with_durable_decisions();
+        let state = State::new(
+            "0123456789abcdef".into(),
+            kepr_core::secmem::SplitKey::new(&[7; 32]).unwrap(),
+            Default::default(),
+            Arc::new(cache),
+        );
+        let log = Log {
+            state: &state,
+            provider: "google",
+            host: "api.example.test",
+            method: "POST",
+            path: "/v1/messages",
+            start: Instant::now(),
         };
-        assert!(cache.decision(record).is_err());
+        let forward = || {
+            let body = b"benign request";
+            let intent = log
+                .decision(None, Some(body))
+                .unwrap_or_else(|_| panic!("decision was refused"));
+            record_result(&state, &intent, ResultOutcome::Ok, 200, body.len()).unwrap();
+        };
+        forward();
+        forward();
+        let concurrent = 8;
+        let start = Barrier::new(concurrent);
+        std::thread::scope(|scope| {
+            for _ in 0..concurrent {
+                scope.spawn(|| {
+                    start.wait();
+                    forward();
+                });
+            }
+        });
+        assert_eq!(sink.results.lock().unwrap().len(), concurrent + 2);
     }
 }

@@ -3,13 +3,13 @@ use super::{client, host_to_kepr_name, in_session, process_env, GitCred};
 use kepr_core::{
     generate::ZeroString,
     protocol::{Request, Response},
+    protocol_store::StoreRequest,
 };
 use std::{collections::HashMap, process::ExitCode};
 
 pub(super) fn matches(value: &ZeroString, host: &str, protocol: &str) -> bool {
-    serde_json::from_str::<GitCred>(value.as_str()).is_ok_and(|c| {
-        c.host.eq_ignore_ascii_case(host) && c.protocol == protocol && !protocol.is_empty()
-    })
+    serde_json::from_str::<GitCred>(value.as_str())
+        .is_ok_and(|c| !protocol.is_empty() && c.protocol == protocol && c.accepts(host, protocol))
 }
 fn legacy_names(host: &str) -> [String; 2] {
     let host = host.to_ascii_lowercase();
@@ -59,31 +59,30 @@ fn migrate(
                 "protected or expiring legacy credential requires explicit re-enrolment".into(),
             );
         }
-        let Response::GetOk { value, .. } = send(&Request::Get {
+        let Response::GetOk {
+            name: returned,
+            value,
+        } = send(&Request::Store(StoreRequest::HelperLookup {
             name: name.clone(),
-            fido2_assertion: None,
-        })?
+        }))?
         else {
             return Err("legacy credential unavailable".into());
         };
+        if returned != name {
+            return Err("legacy credential unavailable".into());
+        }
         if !matches(&value, host, protocol) {
             continue;
         }
-        let req = Request::Set {
-            name: dest.clone(),
-            value: Some(value),
-            generate: None,
-            ttl_secs: None,
-            requires_consent: info.requires_consent,
-            requires_fido2: info.requires_fido2,
-            sealed: None,
-            bindings: None,
-        };
+        let req = Request::Store(StoreRequest::HelperSet {
+            name: dest,
+            expected: None,
+            value,
+        });
         if !matches!(send(&req)?, Response::SetOk { .. }) {
             return Err("migration write failed".into());
         }
-        // Keep the old entry for rollback: the wire API has no compare-and-delete.
-        // Removing it here could delete a concurrent update or a colliding login.
+        // Migration deliberately retains the source for rollback.
         return Ok(());
     }
     Err("no matching structured legacy login; nothing changed".into())
@@ -152,8 +151,8 @@ mod tests {
             let result = migrate(&input, |request| {
                 match request {
                 Request::List => Ok(Response::ListOk { credentials: vec![kepr_core::protocol::CredInfo {name:old.clone(),..Default::default()}],count:1 }),
-                Request::Get { name, .. } => Ok(Response::GetOk { name:name.clone(), value:ZeroString::from_string(serde_json::json!({"host":actual_host,"protocol":"https","username":"u","password":"synthetic"}).to_string()) }),
-                Request::Set { name, value:Some(value), .. } => {
+                Request::Store(StoreRequest::HelperLookup { name }) => Ok(Response::GetOk { name:name.clone(), value:ZeroString::from_string(serde_json::json!({"host":actual_host,"protocol":"https","username":"u","password":"synthetic"}).to_string()) }),
+                Request::Store(StoreRequest::HelperSet { name, value, expected: None }) => {
                     assert!(matches(value, host, "https"));
                     assert_eq!(name, &host_to_kepr_name(host));
                     wrote = true;

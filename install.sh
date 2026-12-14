@@ -216,7 +216,7 @@ if $SYSTEM_MODE; then
         sudo chmod 0644 /etc/profile.d/kepr.sh
         ok "KEPR_SYSTEM_MODE=1 for login shells → /etc/profile.d/kepr.sh"
         info "Scheduled rotations (kepr rotate NAME --every DUR) need, per user: systemctl --user enable --now kepr-rotate.timer"
-        info "Paired devices (kepr device, kepr sync remote add) stay in step with, per user: systemctl --user enable --now kepr-sync.timer"
+        info "Paired devices (kepr device, kepr sync remote-add) stay in step with, per user: systemctl --user enable --now kepr-sync.timer"
     else
         echo "kepr.service failed to start:" >&2
         sudo journalctl -u kepr.service -n 20 --no-pager >&2

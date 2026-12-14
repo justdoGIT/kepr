@@ -189,7 +189,20 @@ kill -HUP "$SPID"
 sleep 1
 secret-tool lookup service imap user alice >/dev/null 2>&1 && bad "the policy did not refuse secret-tool" || ok "a rule refuses the program (after SIGHUP)"
 secret-tool search --all service imap >/dev/null 2>&1 && ok "searching is still allowed" || bad "search refused"
-"$KEPR" secret-service policy check /usr/bin/secret-tool read | has Deny && ok "policy check agrees" || bad "policy check"
+if short_policy=$("$KEPR" --json secret-service policy-check /usr/bin/secret-tool) &&
+	legacy_policy=$("$KEPR" --json secret-service policy check /usr/bin/secret-tool read) &&
+	[ "$short_policy" = "$legacy_policy" ] &&
+	[[ "$short_policy" == $'Deny\n'* ]] && has '"pong"' <<< "$short_policy"; then
+	ok "both policy checks report the same read verdict and response"
+else
+	bad "policy check response differs between spellings"
+fi
+if short_policy=$("$KEPR" --json secret-service policy-check /usr/bin/secret-tool search) &&
+	[[ "$short_policy" == $'Allow\n'* ]] && has '"pong"' <<< "$short_policy"; then
+	ok "policy-check forwards an explicit operation"
+else
+	bad "policy-check search response"
+fi
 rm -f "$XDG_CONFIG_HOME/kepr/secret-service.toml"
 kill -HUP "$SPID"
 sleep 1

@@ -133,77 +133,6 @@ fn audit_chain_path() -> std::path::PathBuf {
     state_dir().join("audit.log")
 }
 
-/// Magic prefixes written by the InProc AEAD backend. Files in
-/// `/etc/credstore.encrypted/` that match the `kepr-*` prefix but do
-/// not start with one of these magics are leftover from the legacy
-/// systemd-creds backend and are unreadable under the new format —
-/// see `sweep_legacy_credstore`.
-///
-/// `kepr_v1\n` is the original InProc format (Phase 0 α2a–α3 — no
-/// per-cred counter). `kepr_v2\n` adds the rollback-protection
-/// counter inside the AEAD plaintext. Both must be preserved on the
-/// startup sweep; only files with neither magic are legacy.
-const INPROC_MAGICS: &[&[u8]] = &[b"kepr_v1\n", b"kepr_v2\n"];
-
-/// Walk `/etc/credstore.encrypted/` for `kepr-*` files and delete any
-/// whose first 8 bytes are not the InProc AEAD magic. The user
-/// authorised this destructive cutover at the migration policy step;
-/// the alternative ("read-fallback to systemd-creds") was rejected to
-/// avoid carrying two backends forever. Each deletion is logged to
-/// the audit channel so post-mortem inspection has a record.
-///
-/// Failures (read-dir, individual unlink) are logged and the sweep
-/// continues — a partial cleanup is better than aborting startup
-/// because of one stuck file.
-fn sweep_legacy_credstore() {
-    use store::CRED_PREFIX;
-    let dir = store::store_dir();
-    let entries = match fs::read_dir(&dir) {
-        Ok(e) => e,
-        Err(_) => return, // dir absent on a fresh install — nothing to do
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if !name_str.starts_with(&format!("{CRED_PREFIX}-")) {
-            continue;
-        }
-        // Sidecar metadata (`*.meta`) and in-flight temp files (`*.tmp*`)
-        // are not credential ciphertext and never carry the InProc magic
-        // header. Sweeping them on every restart silently strips TTL,
-        // consent, and FIDO2 policy gates — `precheck_meta` allows a read
-        // when the sidecar is missing (fail-open), so this used to turn
-        // every daemon restart into a policy bypass. Skip them so the
-        // legacy-format sweep only ever touches actual credential files.
-        if name_str.ends_with(".meta") || name_str.contains(".tmp") {
-            continue;
-        }
-        let path = entry.path();
-        // All currently-supported magics are 8 bytes (`kepr_vN\n`),
-        // so a single fixed-size head buffer covers them all.
-        const HEAD_LEN: usize = 8;
-        let mut head = [0u8; HEAD_LEN];
-        let is_legacy = match fs::File::open(&path).and_then(|mut f| {
-            use std::io::Read;
-            f.read_exact(&mut head)
-        }) {
-            Ok(()) => !INPROC_MAGICS
-                .iter()
-                .any(|m| m.len() == HEAD_LEN && head == **m),
-            // Treat unreadable / too-short files as legacy too — they
-            // cannot decrypt under either backend, so removal is the
-            // honest answer.
-            Err(_) => true,
-        };
-        if is_legacy {
-            match fs::remove_file(&path) {
-                Ok(()) => eprintln!("[kepr-daemon] swept legacy credential: {name_str}"),
-                Err(e) => eprintln!("[kepr-daemon] failed to sweep {name_str}: {e}"),
-            }
-        }
-    }
-}
-
 fn print_help() {
     println!(
         "kepr-daemon — Kepr credential-store daemon\n\nUSAGE:\n  kepr-daemon [user | --user]\n  kepr-daemon help\n\nThe daemon serves the Kepr client over its Unix socket. Credential commands\nsuch as `list` and `unlock` belong to `kepr`, not `kepr-daemon`."
@@ -238,7 +167,7 @@ fn main() {
     }
     daemon_session::check_profile_or_exit();
 
-    fs::create_dir_all(state_dir()).unwrap_or_else(|e| {
+    atomic_file::create_state_dir(&state_dir()).unwrap_or_else(|e| {
         eprintln!("[kepr-daemon] cannot create state directory: {e}");
         std::process::exit(1);
     });
@@ -251,11 +180,19 @@ fn main() {
     // concurrent daemons corrupted the audit chain by racing on the
     // same `next_seq`.
     let _daemon_lock_guard = daemon_singleton::acquire_singleton_lock(&state_dir());
+    let chain = audit_chain::AuditChain::open(audit_chain_path()).unwrap_or_else(|e| {
+        eprintln!("[kepr-daemon] cannot open audit chain: {e}");
+        std::process::exit(1);
+    });
+    audit::install_chain(std::sync::Arc::new(chain)).unwrap_or_else(|e| {
+        eprintln!("[kepr-daemon] cannot install audit chain: {e}");
+        std::process::exit(1);
+    });
     if let Err(error) = daemon_gatex::decisions::reconcile(&state_dir()) {
         eprintln!("[kepr-daemon] cannot reconcile agent decisions: {error}");
         std::process::exit(1);
     }
-    fs::create_dir_all(crate::store::store_dir()).unwrap_or_else(|e| {
+    atomic_file::create_state_dir(&crate::store::store_dir()).unwrap_or_else(|e| {
         eprintln!("[kepr-daemon] cannot create credential directory: {e}");
         std::process::exit(1);
     });
@@ -286,20 +223,8 @@ fn main() {
         daemon_session::unlock_wait::start();
     }
 
-    sweep_legacy_credstore();
     daemon_expiry::spawn_sweeper(versions_for_sweeper);
 
-    let chain = match crate::audit_chain_recovery::open_strict(audit_chain_path()) {
-        Ok(chain) => chain,
-        Err(e) => {
-            eprintln!("[kepr-daemon] cannot open audit chain: {e}");
-            std::process::exit(1);
-        }
-    };
-    audit::install_chain(std::sync::Arc::new(chain)).unwrap_or_else(|e| {
-        eprintln!("[kepr-daemon] cannot install audit chain: {e}");
-        std::process::exit(1);
-    });
     daemon_policy::init();
 
     let socket = kepr_core::protocol::socket_path();

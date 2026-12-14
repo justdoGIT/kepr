@@ -24,34 +24,49 @@
 // is 0700 root-only, so the rollback requires root — at which point
 // the attacker is also the daemon and can forge anything anyway.
 //
-// State file format: a flat JSON object mapping cred-name (the on-disk
-// `kepr-<uid>-<name>` form) to its highest-seen counter. Atomic writes
-// via a per-(pid, thread-id) temp file + rename, created at 0o600 by
-// open(2) so the inode never exists at any wider mode. Same shape as
-// the InProc backend's write_atomic.
+// The JSON `counters` map is durably replaced under the same lock as
+// the credential writes. The vault image uses a separate entry per image.
 
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
+
+use crate::atomic_file::WriteError;
 
 /// On-disk state mapping `kepr-<uid>-<name>` to the highest counter
 /// the daemon has ever stamped into a ciphertext for that cred. The
 /// counter is u64 — at one increment per nanosecond the daemon would
 /// run out after ~584 years.
-#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 struct StateFile {
-    /// JSON map: cred-name → highest counter recorded.
     counters: HashMap<String, u64>,
+    // Retry an unconfirmed image epoch even when re-opening that same epoch.
+    #[serde(skip)]
+    dirty: bool,
+}
+
+impl StateFile {
+    fn set_counter(&mut self, name: &str, value: Option<u64>) {
+        let Some(value) = value else {
+            self.counters.remove(name);
+            return;
+        };
+        if let Some(counter) = self.counters.get_mut(name) {
+            *counter = value;
+        } else {
+            self.counters.insert(name.to_owned(), value);
+        }
+    }
 }
 
 /// Daemon-wide rollback-protection state. One instance lives for the
 /// daemon's lifetime; it owns a Mutex so any worker thread can call
-/// `next` / `verify` without external synchronisation.
+/// `with_next` / `verify` without external synchronisation.
 #[derive(Debug)]
 pub struct VersionState {
     path: PathBuf,
-    counters: Mutex<HashMap<String, u64>>,
+    state: Mutex<StateFile>,
 }
 
 impl VersionState {
@@ -61,128 +76,62 @@ impl VersionState {
     /// A malformed file IS an error; the daemon refuses to start
     /// rather than silently regress to no rollback protection.
     pub fn load(path: PathBuf) -> Result<Self, String> {
-        let counters = if path.exists() {
-            let bytes = fs::read(&path).map_err(|e| format!("read state: {e}"))?;
-            let state: StateFile =
-                serde_json::from_slice(&bytes).map_err(|e| format!("parse state: {e}"))?;
-            state.counters
-        } else {
-            HashMap::new()
+        let state = match fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| format!("parse state: {e}"))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => StateFile::default(),
+            Err(e) => return Err(format!("read state: {e}")),
         };
         Ok(Self {
             path,
-            counters: Mutex::new(counters),
+            state: Mutex::new(state),
         })
     }
 
-    /// Run `f` with the next counter for `cred_name`, atomically.
-    /// The closure does the actual on-disk write of the ciphertext
-    /// for that counter; on closure success the new counter is
-    /// committed and the state file is persisted, on closure failure
-    /// the in-memory map is left untouched and disk state is
-    /// unchanged.
-    ///
-    /// Codex flagged two P1s on the previous shape:
-    ///
-    ///   1. The earlier `next()` advanced the in-memory counter
-    ///      *before* the caller wrote the ciphertext file. If the
-    ///      file write then failed (ENOSPC, rename failure), the
-    ///      cred became unreadable: the on-disk file still carried
-    ///      the old counter while the state's high-water mark had
-    ///      jumped, so subsequent `get` calls were rejected as
-    ///      rollback. Running the file IO first, committing the
-    ///      counter only on success, fixes this.
-    ///
-    ///   2. The earlier `next()` released the mutex before
-    ///      persisting the cloned snapshot to disk. Two concurrent
-    ///      `next()` calls could persist their snapshots in either
-    ///      order, so an older snapshot could land on disk last and
-    ///      overwrite a newer counter. After a daemon restart, the
-    ///      reloaded state could be lower than what the in-memory
-    ///      one had committed, weakening rollback protection.
-    ///      Holding the lock through the file IO (this includes the
-    ///      caller's closure) and the subsequent persist serialises
-    ///      both mutations and avoids the lost-update race.
-    ///
-    /// Trade-off: encrypts across different credentials also
-    /// serialise on this lock. The daemon's encrypt rate is bounded
-    /// by user activity (a few `set` ops/sec at most for any normal
-    /// workload), so the throughput cost is negligible compared to
-    /// the correctness win.
+    // An interrupted writer may have published only part of a reservation.
+    // Only a fresh load may trust the counters again.
+    fn lock(&self) -> Result<MutexGuard<'_, StateFile>, &'static str> {
+        self.state.lock().map_err(|_| "version state poisoned")
+    }
+
+    /// Reserve the counter durably *before* publishing ciphertext. Hold the
+    /// mutex through both operations so another snapshot cannot race them.
+    /// Only a known pre-rename failure permits undoing the reservation. A
+    /// crash in between can leave the old file unreadable until a retry.
     pub fn with_next<F>(&self, cred_name: &str, f: F) -> Result<u64, String>
     where
-        F: FnOnce(u64) -> Result<(), String>,
+        F: FnOnce(u64) -> Result<(), WriteError>,
     {
-        let mut map = self.counters.lock().unwrap();
-        let prev = map.get(cred_name).copied();
-        let next = prev.unwrap_or(0) + 1;
-
-        // Two-phase commit. Codex's rollback-protection re-review
-        // surfaced the underlying atomicity requirement: the rollback
-        // floor (state) and the on-disk ciphertext (file) MUST advance
-        // together, or the daemon must be left with consistent old
-        // values, or the cred must brick. Anything in between (file
-        // ahead of state, or vice versa) lets an attacker replay a
-        // ciphertext whose counter no longer matches the floor.
-        //
-        // Strategy: bump state first. If state-persist fails, file IO
-        // never runs. If state-persist succeeds, run file IO. If file
-        // IO fails, attempt to revert state. The revert failing is
-        // the only path that leaves an inconsistency, and there state
-        // is ahead of file — verify rejects the older file, so the
-        // cred bricks. Bricked > replayable.
-
-        // Phase 1: persist the new counter.
-        map.insert(cred_name.to_string(), next);
-        let snapshot = map.clone();
-        if let Err(e) = self.persist(&snapshot) {
-            // State persist failed. Revert in-memory and bail out;
-            // file IO was never attempted.
-            match prev {
-                Some(p) => {
-                    map.insert(cred_name.to_string(), p);
-                }
-                None => {
-                    map.remove(cred_name);
-                }
+        let mut state = self.lock()?;
+        let prev = state.counters.get(cred_name).copied();
+        let next = prev
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or("counter exhausted")?;
+        state.set_counter(cred_name, Some(next));
+        if let Err(e) = self.persist(&mut state) {
+            // A renamed reservation can already be observed on disk. Never
+            // lower it with a subsequent write to a different credential.
+            if matches!(e, WriteError::BeforeRename(_)) {
+                state.set_counter(cred_name, prev);
             }
-            return Err(e);
+            return Err(e.into());
         }
-
-        // Phase 2: file IO. The state floor is now at `next`, so
-        // any successful write at `next` produces a verify-clean
-        // ciphertext.
-        if let Err(e) = f(next) {
-            // File IO failed AFTER state was persisted. Try to
-            // revert state to its prior value so the existing
-            // on-disk ciphertext (still at the old counter) keeps
-            // verifying.
-            match prev {
-                Some(p) => {
-                    map.insert(cred_name.to_string(), p);
+        match f(next) {
+            Ok(()) => Ok(next),
+            Err(WriteError::AfterRename(e)) => Err(e),
+            Err(WriteError::BeforeRename(e)) => {
+                state.set_counter(cred_name, prev);
+                if let Err(revert) = self.persist(&mut state) {
+                    // Keep the stricter floor in memory and in future snapshots.
+                    state.set_counter(cred_name, Some(next));
+                    return Err(format!(
+                        "{e} (state revert failed: {})",
+                        String::from(revert)
+                    ));
                 }
-                None => {
-                    map.remove(cred_name);
-                }
+                Err(e)
             }
-            let snapshot = map.clone();
-            if let Err(rev_err) = self.persist(&snapshot) {
-                // Revert persist also failed: state on disk is at
-                // `next`, no new file exists, existing ciphertext
-                // (if any) is at `prev`. verify(prev vs next)
-                // rejects, so subsequent reads of the cred return
-                // "credential unavailable" until a successful retry
-                // of with_next. The cred is bricked, NOT replayable
-                // — strictly better than the previous shape, which
-                // could leak a replay window in the same scenario.
-                return Err(format!(
-                    "{e} (state revert also failed: {rev_err}; cred is now unreadable until retry)"
-                ));
-            }
-            return Err(e);
         }
-
-        Ok(next)
     }
 
     /// Verify a ciphertext-embedded counter is acceptable: it must be
@@ -197,8 +146,8 @@ impl VersionState {
     /// but the moment it is overwritten via `set` it becomes a v2
     /// file with counter=1 and rollback protection takes effect.
     pub fn verify(&self, cred_name: &str, file_counter: u64) -> Result<(), String> {
-        let map = self.counters.lock().unwrap();
-        let recorded = map.get(cred_name).copied().unwrap_or(0);
+        let state = self.lock()?;
+        let recorded = state.counters.get(cred_name).copied().unwrap_or(0);
         if file_counter < recorded {
             Err(format!(
                 "rollback detected: file counter {file_counter} < recorded {recorded}"
@@ -223,48 +172,35 @@ impl VersionState {
     /// does — out-of-order persistence between a tombstone and a
     /// concurrent `with_next` would corrupt the state file.
     pub fn tombstone(&self, cred_name: &str) -> Result<(), String> {
-        let mut map = self.counters.lock().unwrap();
-        let current = map.get(cred_name).copied().unwrap_or(0);
-        let bumped = current + 1;
-        map.insert(cred_name.to_string(), bumped);
-        let snapshot = map.clone();
-        if let Err(e) = self.persist(&snapshot) {
-            // Symmetric with with_next: revert the in-memory bump on
-            // persist failure so on-disk and in-memory don't diverge.
-            map.insert(cred_name.to_string(), current);
-            return Err(e);
-        }
-        Ok(())
+        self.with_next(cred_name, |_| Ok(())).map(drop)
     }
 
     /// Raise `name`'s high-water mark to `value` if that is higher (never
     /// lowers it). The vault image records its epoch here (daemon_vault),
     /// so an older copy of the image is refused like an older cred file.
     pub fn raise(&self, name: &str, value: u64) -> Result<(), String> {
-        let mut map = self.counters.lock().unwrap();
-        let current = map.get(name).copied().unwrap_or(0);
-        if value <= current {
+        let mut state = self.lock()?;
+        if value > state.counters.get(name).copied().unwrap_or(0) {
+            // The image has already committed. Never forget its epoch even
+            // when the state file is temporarily unavailable.
+            state.set_counter(name, Some(value));
+        } else if !state.dirty {
             return Ok(());
         }
-        map.insert(name.to_string(), value);
-        let snapshot = map.clone();
-        if let Err(e) = self.persist(&snapshot) {
-            map.insert(name.to_string(), current);
-            return Err(e);
-        }
-        Ok(())
+        self.persist(&mut state).map_err(String::from)
     }
 
-    fn persist(&self, counters: &HashMap<String, u64>) -> Result<(), String> {
-        let state = StateFile {
-            counters: counters.clone(),
-        };
-        let bytes = serde_json::to_vec(&state).map_err(|e| format!("serialise state: {e}"))?;
-        let parent = self.path.parent().ok_or("invalid state path (no parent)")?;
-        if !parent.exists() {
-            fs::create_dir_all(parent).map_err(|e| format!("create state dir: {e}"))?;
-        }
-        crate::atomic_file::write(&self.path, &bytes, 0o600)
+    fn persist(&self, state: &mut StateFile) -> Result<(), WriteError> {
+        state.dirty = true;
+        let bytes = serde_json::to_vec(&*state).map_err(|e| format!("serialise state: {e}"))?;
+        let parent = self
+            .path
+            .parent()
+            .ok_or_else(|| "invalid state path (no parent)".to_owned())?;
+        crate::atomic_file::create_state_dir(parent)?;
+        crate::atomic_file::write_tracked(&self.path, &bytes, 0o600)?;
+        state.dirty = false;
+        Ok(())
     }
 }
 
@@ -283,8 +219,27 @@ mod tests {
     /// Test helper: succeed-immediately closure. Used wherever a test
     /// just wants to advance the counter without simulating any real
     /// file IO.
-    fn ok_io<T>(_: T) -> Result<(), String> {
+    fn ok_io<T>(_: T) -> Result<(), WriteError> {
         Ok(())
+    }
+
+    #[test]
+    fn interrupted_publication_refuses_access_until_reload() {
+        let (s, _dir) = fresh_state();
+        s.with_next("FOO", ok_io).unwrap();
+        let interrupted = std::panic::catch_unwind(|| {
+            let _ = s.with_next("FOO", |_| panic!("interrupted after reservation"));
+        });
+        assert!(interrupted.is_err());
+        assert!(s.verify("FOO", 2).is_err());
+        assert!(s.with_next("FOO", |_| panic!("must not publish")).is_err());
+        assert!(s.tombstone("FOO").is_err());
+        assert!(s.raise("IMAGE", 7).is_err());
+
+        let reopened = VersionState::load(s.path.clone()).unwrap();
+        assert!(reopened.verify("FOO", 1).is_err());
+        reopened.verify("FOO", 2).unwrap();
+        assert_eq!(reopened.with_next("FOO", ok_io).unwrap(), 3);
     }
 
     #[test]
@@ -317,11 +272,69 @@ mod tests {
         // gets counter=1.
         let (s, _d) = fresh_state();
         let err = s
-            .with_next("FOO", |_| Err("simulated ENOSPC".to_string()))
+            .with_next("FOO", |_| {
+                Err(WriteError::BeforeRename("simulated ENOSPC".into()))
+            })
             .expect_err("io failure propagates");
         assert!(err.contains("ENOSPC"));
-        // State is untouched: a subsequent call still returns 1.
-        assert_eq!(s.with_next("FOO", ok_io).unwrap(), 1);
+        let restarted = VersionState::load(s.path.clone()).unwrap();
+        assert_eq!(restarted.with_next("FOO", ok_io).unwrap(), 1);
+    }
+
+    #[test]
+    fn failed_sync_of_a_published_reservation_stops_the_write_and_keeps_the_floor() {
+        let (s, _d) = fresh_state();
+        s.with_next("FOO", ok_io).unwrap();
+        crate::atomic_file::tests::fail_directory_sync(&s.path);
+        assert!(s
+            .with_next("FOO", |_| panic!("reservation not durable"))
+            .is_err());
+        assert!(s.verify("FOO", 1).is_err());
+        s.with_next("OTHER", ok_io).unwrap();
+        let restarted = VersionState::load(s.path.clone()).unwrap();
+        assert!(restarted.verify("FOO", 1).is_err());
+        assert_eq!(restarted.with_next("FOO", ok_io).unwrap(), 3);
+    }
+
+    #[test]
+    fn epoch_sync_failure_is_retried_even_for_the_same_epoch() {
+        let (s, _d) = fresh_state();
+        crate::atomic_file::tests::fail_directory_sync(&s.path);
+        assert!(s.raise("IMAGE", 7).is_err());
+        assert!(s.verify("IMAGE", 6).is_err());
+        crate::atomic_file::tests::fail_directory_sync(&s.path);
+        assert!(s.raise("IMAGE", 7).is_err());
+        s.raise("IMAGE", 7).unwrap();
+        let restarted = VersionState::load(s.path.clone()).unwrap();
+        assert!(restarted.verify("IMAGE", 6).is_err());
+    }
+
+    #[test]
+    fn failed_revert_cannot_lower_the_floor_on_a_later_write() {
+        let (s, d) = fresh_state();
+        let saved = d.path().join("reserved");
+        s.with_next("FOO", ok_io).unwrap();
+        let result = s.with_next("FOO", |_| {
+            fs::rename(&s.path, &saved).unwrap();
+            fs::create_dir(&s.path).unwrap();
+            Err(WriteError::BeforeRename("write failed".into()))
+        });
+        assert!(result.unwrap_err().contains("revert"));
+        assert!(s.verify("FOO", 1).is_err());
+        fs::remove_dir(&s.path).unwrap();
+        fs::rename(saved, &s.path).unwrap();
+        s.with_next("OTHER", ok_io).unwrap();
+        let restarted = VersionState::load(s.path.clone()).unwrap();
+        assert!(restarted.verify("FOO", 1).is_err());
+    }
+
+    #[test]
+    fn exhausted_counters_never_wrap() {
+        let (s, _d) = fresh_state();
+        s.raise("FOO", u64::MAX).unwrap();
+        assert!(s.with_next("FOO", |_| panic!("must not publish")).is_err());
+        assert!(s.tombstone("FOO").is_err());
+        assert!(s.verify("FOO", u64::MAX - 1).is_err());
     }
 
     #[test]
@@ -434,30 +447,16 @@ mod tests {
 
     #[test]
     fn with_next_reverts_in_memory_on_persist_failure() {
-        // P2 fix from Codex: when persist fails AFTER the file IO
-        // succeeds, the in-memory map must NOT stay ahead of the
-        // durable state file. Otherwise a daemon restart that reloads
-        // from disk would regress the rollback floor below ciphertexts
-        // we just produced. Pin the revert.
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let state_path = dir.path().join("state.json");
-        let s = VersionState::load(state_path).unwrap();
-
-        // First call persists successfully — recorded = 1.
+        let (s, d) = fresh_state();
         s.with_next("FOO", ok_io).unwrap();
-
-        // Make the parent dir non-writable so the next persist's
-        // tempfile creation fails with EACCES.
-        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o500)).unwrap();
-
-        let err = s.with_next("FOO", ok_io);
-
-        // Restore permissions BEFORE assertions so TempDir cleanup
-        // can run regardless of test outcome.
-        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
-
+        let saved = d.path().join("saved");
+        fs::rename(&s.path, &saved).unwrap();
+        fs::create_dir(&s.path).unwrap();
+        let err = s.with_next("FOO", |_| panic!("reservation failed"));
         assert!(err.is_err(), "persist failure must propagate");
+        assert!(VersionState::load(s.path.clone()).is_err());
+        fs::remove_dir(&s.path).unwrap();
+        fs::rename(saved, &s.path).unwrap();
 
         // The critical post-condition: in-memory state is reverted
         // to its previous value (recorded = 1), not stuck at 2.

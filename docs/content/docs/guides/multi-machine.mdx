@@ -67,9 +67,9 @@ who is paired. Up to 32 devices can be paired.
 On each machine:
 
 ```bash
-kepr sync remote add dir:/mnt/shared/kepr
+kepr sync remote-add dir:/mnt/shared/kepr
 # Or use rsync over SSH:
-# kepr sync remote add rsync:user@host:/srv/kepr-sync
+# kepr sync remote-add rsync:user@host:/srv/kepr-sync
 kepr sync now
 ```
 
@@ -143,7 +143,7 @@ public key is enough.
 
 ```bash
 kepr share key                                       # bob: print his public key (kepr-pk2-…)
-kepr share contact add bob kepr-pk2-…                # alice: pin it once
+kepr share contact-add bob kepr-pk2-…                 # alice: pin it once
 kepr share send DB_PASS --to bob --ttl 3600 -o db.share
 kepr share receive db.share                          # bob: stored as DB_PASS (or --as NAME)
 ```
@@ -163,7 +163,7 @@ updates only what changed. The details are in the
 
 | What you see | Why, and what to do |
 | --- | --- |
-| `no sync remotes: kepr sync remote add URL` | This machine has no remote yet. |
+| `no sync remotes: kepr sync remote-add URL` | This machine has no remote yet. |
 | `no devices enrolled: pair them first` | Run `kepr device add` and `enroll` between the machines (both directions). |
 | `ignored NAME.bundle on …` | That device is not paired here, or its bundle was not encrypted to this machine. Pair it in the missing direction. |
 | The timer's run failed | `journalctl --user -u kepr-sync.service` names the cause; a locked store (`kepr unlock`) and an unreachable remote are the usual two. |

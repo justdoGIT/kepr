@@ -6,7 +6,7 @@
 // tagged variant, so the `cmd` / `kind` names here must not repeat one in
 // protocol.rs.
 //
-// Nothing here carries a secret value: names, tags and folder paths only.
+use crate::generate::ZeroString;
 
 use serde::{Deserialize, Serialize};
 
@@ -38,6 +38,16 @@ pub enum StoreRequest {
     /// T11.2: `rm --force`: delete at once, skipping the trash. Answered
     /// with `Response::DeleteOk`.
     DeleteNow { name: String },
+    /// Exact, non-interactive lookup; absence is distinct from refusal.
+    HelperLookup { name: String },
+    /// Replace only the observed value, or create only when absent.
+    HelperSet {
+        name: String,
+        expected: Option<[u8; 32]>,
+        value: ZeroString,
+    },
+    /// Trash only the observed value, never an alias or its target.
+    HelperErase { name: String, expected: [u8; 32] },
     /// T11.5: make `alias` resolve to `target` (one hop, no value copy).
     Link { alias: String, target: String },
     /// T11.9: delete every credential of the caller, its history, trash
@@ -61,6 +71,7 @@ pub enum StoreRequest {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum StoreResponse {
+    HelperMissing,
     /// The credential's tags and folder after an `Organize`.
     OrganizeOk {
         name: String,

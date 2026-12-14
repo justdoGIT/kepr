@@ -1,6 +1,6 @@
 // cli_sharing/contacts.rs — T11.15 share contacts and the share report.
 //
-//   kepr share contact add NAME KEY | contact ls | contact rm NAME
+//   kepr share contact-add NAME KEY | share contact-ls | share contact-rm NAME
 //   kepr share report        sent shares: to, when, expires, opened?
 //
 // `share send --to NAME`, `--view-window` and `--qr` are in cli_share.rs
@@ -13,7 +13,8 @@ use super::{parse_duration, send};
 use crate::cli_extra::flag;
 use crate::{cli_mode, cli_ui};
 
-const USAGE: &str = "usage: kepr share contact add NAME KEY | contact ls | contact rm NAME";
+const USAGE: &str =
+    "usage: kepr share contact-add NAME KEY | share contact-ls | share contact-rm NAME";
 
 /// `--view-window 5m` → seconds.
 pub fn view_window_arg(args: &[String]) -> Result<Option<u64>, Response> {
@@ -25,7 +26,7 @@ pub fn view_window_arg(args: &[String]) -> Result<Option<u64>, Response> {
 
 fn print_contacts(contacts: &[ContactInfo]) {
     if contacts.is_empty() {
-        cli_ui::info("No contacts pinned (kepr share contact add NAME KEY).");
+        cli_ui::info("No contacts pinned (kepr share contact-add NAME KEY).");
         return;
     }
     for c in contacts {
@@ -33,14 +34,14 @@ fn print_contacts(contacts: &[ContactInfo]) {
     }
 }
 
-pub fn cmd_contact(args: &[String]) -> Response {
-    let r = match (args.first().map(String::as_str), args.get(1), args.get(2)) {
-        (Some("add"), Some(name), Some(key)) => send(SharingRequest::ShareContactAdd {
+pub fn cmd_contact(action: Option<&str>, args: &[String]) -> Response {
+    let r = match (action, args) {
+        (Some("add"), [name, key, ..]) => send(SharingRequest::ShareContactAdd {
             name: name.clone(),
             key: key.clone(),
         }),
-        (Some("ls" | "list"), None, _) => send(SharingRequest::ShareContactList),
-        (Some("rm" | "remove"), Some(name), None) => {
+        (Some("ls" | "list"), []) => send(SharingRequest::ShareContactList),
+        (Some("rm" | "remove"), [name]) => {
             send(SharingRequest::ShareContactRemove { name: name.clone() })
         }
         _ => return Response::fail(USAGE),
@@ -150,8 +151,8 @@ mod tests {
 
     #[test]
     fn contact_usage() {
-        for bad in [&[][..], &["add".to_string()][..], &["frob".to_string()][..]] {
-            assert!(matches!(cmd_contact(bad), Response::Err { .. }));
+        for action in [None, Some("add"), Some("frob")] {
+            assert!(matches!(cmd_contact(action, &[]), Response::Err { .. }));
         }
     }
 }

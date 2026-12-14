@@ -489,9 +489,7 @@ fi
 # not commit. Pin v2 specifically; v1 acceptance is reserved for the
 # read path tested implicitly by `get` on a pre-#59 cred.
 #
-# Source of truth for the supported set of magics: `INPROC_MAGICS`
-# in src/daemon.rs (used by `sweep_legacy_credstore`). When that
-# slice gains `kepr_v3\n`, update the assertion below in lock-step.
+# Update the assertion when the credential writer changes its format.
 step "14. on-disk cred starts with the kepr_v2 magic"
 
 if [ "$can_root" = 1 ]; then
@@ -544,29 +542,12 @@ else
     skip "no root/sudo — cannot stat /var/lib/kepr/master.key"
 fi
 
-# ── 16. Legacy-cred sweep on daemon restart (root or sudo) ───────────────────
-# Plant a fake legacy file (no kepr_v1 magic) under /etc/credstore.encrypted/
-# with a kepr-* prefix, then bounce the daemon. The startup sweep should
-# delete it. Idempotent: a second restart finds nothing to do.
-step "16. daemon sweeps legacy systemd-creds files on restart"
-
+# ── 16. Unsupported ciphertext stays available for recovery ──────────────────
+step "16. daemon preserves an unrecognized credential on restart"
 if [ "$can_root" = 1 ] && command -v systemctl >/dev/null; then
-    UID_NUM=$(id -u)
-    LEGACY_NAME="kepr-${UID_NUM}-legacy-sweep-test"
-    LEGACY_PATH="/etc/credstore.encrypted/${LEGACY_NAME}"
-
-    # Plant a file that looks like the old systemd-creds blob: no kepr_v1
-    # magic, just opaque bytes. The sweep should pick it up because the
-    # filename matches the kepr-* prefix.
-    run_root sh -c "echo 'pretend-systemd-creds-blob' > '$LEGACY_PATH'"
-
+    probe=$(run_root mktemp "/etc/credstore.encrypted/kepr-$(id -u)-restart-XXXXXXXX")
+    printf '%s' 'interrupted' | run_root tee "$probe" >/dev/null
     if run_root systemctl restart kepr.service 2>/dev/null; then
-        # Give the daemon a beat to come up and run sweep_legacy_credstore.
-        # The accept loop is reachable via `kepr list` once it's listening.
-        # Track whether the daemon ever came back: if it didn't, the
-        # legacy-file check is meaningless and we must report a real
-        # failure rather than a false PASS — Codex flagged the loop as
-        # silently swallowing a permanent-down daemon on first review.
         ready=0
         for _ in 1 2 3 4 5; do
             if kepr --json list >/dev/null 2>&1; then
@@ -575,22 +556,19 @@ if [ "$can_root" = 1 ] && command -v systemctl >/dev/null; then
             fi
             sleep 1
         done
-
         if [ "$ready" = 0 ]; then
-            fail "daemon did not come back after restart — sweep result is undecidable"
-            run_root rm -f "$LEGACY_PATH" || true
-        elif run_root test -e "$LEGACY_PATH"; then
-            fail "legacy file still present after restart: $LEGACY_PATH"
-            run_root rm -f "$LEGACY_PATH" || true
+            fail "daemon did not come back after restart"
+        elif printf '%s' 'interrupted' | run_root cmp -s - "$probe"; then
+            pass "unknown credential survived restart unchanged"
         else
-            pass "legacy file swept on restart"
+            fail "unknown credential lost or changed on restart"
         fi
     else
         skip "systemctl restart kepr.service failed (test cannot proceed)"
-        run_root rm -f "$LEGACY_PATH" || true
     fi
+    run_root rm -f "$probe"
 else
-    skip "no root/sudo or no systemctl — cannot exercise the daemon-restart sweep"
+    skip "no root/sudo or no systemctl for daemon restart"
 fi
 
 # ── 17. kepr exec provisions credentials into a child process ────────────────
@@ -973,23 +951,29 @@ else
     skip "no root/sudo — cannot read /var/lib/kepr/audit.log"
 fi
 
-# ── 25. kepr audit-verify reports a clean chain ──────────────────────────────
-# Phase 2 δ.3: CLI walks the daemon's hash-chained audit log via
-# Request::AuditVerify and reports entry count + head hash. The
-# log file is root-only readable (0o640 root:root); the verify
-# request goes through the daemon, which is the only process that
-# can read it. Skip if the chain doesn't exist yet (fresh install
-# with no events).
-step "25. kepr audit-verify reports a clean chain"
+# ── 25. kepr audit verify reports a clean chain ─────────────────────────────
+step "25. kepr audit verify reports a clean chain"
 
 if [ "$can_root" = 1 ] && run_root test -f /var/lib/kepr/audit.log; then
-    av_out=$(kepr --json audit-verify 2>&1 || true)
-    if echo "$av_out" | jq -e '.kind == "audit_ok" and (.entries | type == "number") and (.last_hash | type == "string" and (length == 64))' >/dev/null; then
-        entries=$(echo "$av_out" | jq -r '.entries')
-        pass "audit-verify: $entries entries, head hash is 64-hex"
+    for audit_command in 'audit verify' 'audit-verify'; do
+        read -r -a audit_args <<< "$audit_command"
+        if av_out=$(kepr --json "${audit_args[@]}" 2>&1) &&
+            jq -e '.kind == "audit_ok" and (.entries | type == "number") and (.last_hash | type == "string" and (length == 64))' >/dev/null <<< "$av_out"; then
+            pass "$audit_command returns the entry count and chain head"
+        else
+            fail "$audit_command returned an unexpected response: $av_out"
+        fi
+    done
+    anchor_file=$(mktemp -t kepr-e2e-anchor-XXXXXX)
+    if jq -e 'select(.kind == "audit_ok" and .entries > 0) | {seq: .entries, hash: .last_hash}' \
+        -c <<< "$av_out" > "$anchor_file" &&
+        av_out=$(kepr --json audit verify --anchor "$anchor_file" 2>&1) &&
+        jq -e '.kind == "policy_done" and (.message | contains("1 anchor(s) match"))' >/dev/null <<< "$av_out"; then
+        pass "audit verify --anchor checks a published chain head"
     else
-        fail "audit-verify response shape unexpected: $(printf '%s' "$av_out" | tr '\n' ' ')"
+        fail "audit verify --anchor returned an unexpected response: $av_out"
     fi
+    rm -f "$anchor_file"
 else
     skip "no root or no audit.log present — daemon not Phase-2-δ-aware yet"
 fi

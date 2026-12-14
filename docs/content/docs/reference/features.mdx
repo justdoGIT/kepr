@@ -28,7 +28,7 @@ verbs print their usage line when called without arguments.
 | `history` | `KEY [--diff A B]` | Saved versions (no values); `--diff` names the record fields that changed. |
 | `restore` | `KEY --version N` | Make version N current again (undoable). |
 | `doctor` | `[--verify]` | Setup and hardening checks; `--verify` decrypt-checks the whole store. |
-| `audit-verify` | — | Verify the hash-chained audit log. |
+| `audit verify` | `[--anchor FILE]` | Verify the hash-chained audit log. With `--anchor`, also check published chain heads. |
 
 ### Lock, unlock and recovery
 
@@ -84,11 +84,11 @@ verbs print their usage line when called without arguments.
 | `share receive` | `[FILE] [--as KEY]` | Store a received envelope. |
 | `share open` | `LINK [--from FILE] [--as KEY]` | Fetch (relay) or read (file) a one-time link and store it. |
 | `share check` | — | Ask the relays which of your links were opened. |
-| `share contact` | `add NAME KEY` · `ls` · `rm NAME` | Pin contacts' share keys. |
+| `share contact-add` · `share contact-ls` · `share contact-rm` | `NAME KEY` · — · `NAME` | Pin, list or remove contacts' share keys. |
 | `share report` | — | Sent shares: to whom, when, expiry, opened. |
 | `folder` | `share FOLDER --to NAME\|KEY [--to …] -o FILE [--sealed]` · `import FILE [--overwrite] [--yes]` | Signed bundle of a folder for chosen share keys. |
 | `device` | `add LABEL [--oidc ISSUER]` · `enroll TOKEN [-o FILE]` · `enroll --from FILE` · `ls` · `rm ID\|LABEL` | Enrol your other machines; `enroll` also takes `--oidc ISSUER --client-id ID [--subject WHO]`. |
-| `sync remote` | `add URL` · `rm URL` · `ls` | Where devices meet: `dir:PATH`, `git:URL`, `s3:BUCKET[/PREFIX]`, `rsync:PATH` or `rsync:HOST:/PATH` (rsync CLI; SSH for remote hosts). |
+| `sync remote-add` · `sync remote-ls` · `sync remote-rm` | `URL` · — · `URL` | Where devices meet: `dir:PATH`, `git:URL`, `s3:BUCKET[/PREFIX]`, `rsync:PATH` or `rsync:HOST:/PATH` (rsync CLI; SSH for remote hosts). |
 | `sync now` | `[--remote URL]` | Merge the other devices' bundles, then push this device's. |
 | `sync push` | `--map FILE [--dry-run]` | Push many credentials to cloud secret stores. |
 | `sync import` | `--from SRC [--prefix P] [--name-prefix N] [--seal] [--overwrite] [--yes]` | Import a cloud store's secrets. |
@@ -106,7 +106,7 @@ verbs print their usage line when called without arguments.
 | `canary` | `plant [--for PROVIDER] [--name NAME] [--in FILE\|DIR]` · `ls` · `rm NAME` · `listen --listen ADDR:PORT` | Decoy keys that raise an alarm when used. |
 | `exe` | `KEY [--allow PATH]... [--clear]` | Show, replace or drop the programs allowed to read KEY. |
 | `audit forward` | `--to jsonl:PATH\|syslog:udp://HOST[:PORT]\|otlp:URL [--once] [--interval SECS] [--state FILE]` | Stream audit events (never values) to a SIEM. |
-| `audit anchor` / `audit verify` | `anchor --to jsonl:PATH\|syslog:udp://HOST[:PORT]\|s3:BUCKET[/PREFIX] [--once] [--interval SECS]` · `verify --anchor FILE` | Publish the audit chain head elsewhere; check the log against published heads. |
+| `audit anchor` | `--to jsonl:PATH\|syslog:udp://HOST[:PORT]\|s3:BUCKET[/PREFIX] [--once] [--interval SECS] [--state FILE]` | Publish the audit chain head elsewhere. |
 | `alerts` | `check [--file F]` · `run [--once] [--file F] [--interval SECS] [--state FILE]` | Post matching audit events to webhooks. |
 | `anomaly` | `check [--rules F]` · `run [--journal daemon\|FILE\|-] [--rules F] [--once] [--interval SECS] [--state F]` | Watch the gate journal for unusual traffic. |
 | `usage` | `[--days N]` · `--report [--days N] [--unused-days N] [--prices FILE]` | Uses per key; `--report`: agent traffic, cost and unused bindings. |
@@ -408,7 +408,7 @@ useless to anyone but the recipient.
 ### Contacts, QR codes and view windows
 
 ```bash
-kepr share contact add bob kepr-pk2-…         # pin bob's key once
+kepr share contact-add bob kepr-pk2-…         # pin bob's key once
 kepr share send DB_PASS --to bob --view-window 5m --qr
 kepr share report                             # to whom, when, expiry, opened?
 ```
@@ -477,9 +477,9 @@ kepr device rm laptop
 ### Multi-device sync
 
 ```bash
-kepr sync remote add dir:/mnt/usb/kepr
+kepr sync remote-add dir:/mnt/usb/kepr
 # Or use rsync over SSH:
-kepr sync remote add rsync:user@host:/srv/kepr-sync
+kepr sync remote-add rsync:user@host:/srv/kepr-sync
 kepr sync now
 ```
 
@@ -729,9 +729,15 @@ way (see [Rotation and cloud secrets](#rotation-and-cloud-secrets)).
 
 It imports them through the same plan / `--yes` flow as `kepr import`.
 
-Git and Docker entries are stored as `GIT_<HOST>` and `DOCKER_<HOST>`
-records in the format `git-credential-kepr` and `docker-credential-kepr`
-read. Pointing those tools at the kepr helper therefore works at once.
+`git-credential-kepr` and `docker-credential-kepr` can read discovered
+logins immediately. Git keeps the protocol and host, including any port.
+Simple Git hosts use `GIT_<HOST>` and other hosts use `GIT2_<HASH>`.
+New Docker logins use `DOCKER2_<HASH>` of the registry host and port.
+An existing `DOCKER_<HOST>` login stays in its original slot when its
+registry matches. A failed lookup stops the update. If the login changes
+between planning and writing, rerun discovery to review the new plan.
+Discovery rules still match the original `GIT_<HOST>` and `DOCKER_<HOST>`
+labels before the helpers look up a destination.
 Source files are never changed. For each file, the report says how to stop
 keeping the secret there.
 
@@ -1055,7 +1061,8 @@ KWallet. The guide is [Replace GNOME Keyring](/docs/guides/replace-gnome-keyring
 | `secret-service import [--dry-run] [--overwrite]` | Copies the current provider's items (collections by id or label; its default collection into kepr's `login`). Existing items are kept unless `--overwrite`; a dry run reads no secret. |
 | `secret-service status` | Who owns the name, whether takeover is on, the policy file, and what could still start GNOME Keyring first (units, `pam_gnome_keyring.so`). |
 | `secret-service log [-n N]` | The call log (program, operation, item id and label, result). |
-| `secret-service policy [check EXE [read\|write\|search]]` | Shows the rule file (or an example) / the verdict for a program. |
+| `secret-service policy` | Shows the rule file or an example. |
+| `secret-service policy-check EXE [read\|write\|search]` | Shows the policy verdict for a program. |
 | `secret store\|lookup\|search\|clear\|ls` | `secret-tool` verbs against the same items, without libsecret. `store` reads the secret on stdin; `search` shows labels and attributes only (`--secrets` adds the values). |
 
 * **Protocol.** Secret Service 0.2 over a hand-written D-Bus implementation
@@ -1583,7 +1590,7 @@ provider. The listener must be reachable by whoever sends the webhook.
   `seq`, so a truncated or wholly replaced log fails.
 - The daemon verifies only what was appended since its last start
   (`audit.log.ckpt`, trusted for seven days; `KEPR_AUDIT_FULL_VERIFY=1`
-  forces a full walk). `kepr audit-verify` always checks the whole file.
+  forces a full walk). `kepr audit verify` always checks the whole file.
 - `kepr alerts run` posts audit events matching `~/.config/kepr/alerts.toml`
   rules to Slack, Teams, Discord or ntfy webhooks, throttled per rule;
   held matches are counted in the next alert, and the first run starts at
@@ -1911,7 +1918,7 @@ journalctl -t kepr-daemon KEPR_OP=get KEPR_RESULT=fail
   `user`, `result`.
 </Check>
 
-The same events go to the hash-chained audit log (`kepr audit-verify`),
+The same events go to the hash-chained audit log (`kepr audit verify`),
 which `kepr usage`, `kepr report access`, `kepr audit forward` and
 `kepr alerts` read.
 
