@@ -12,6 +12,10 @@ on:
 permissions:
   contents: read
 
+env:
+  # .cargo/config.toml wraps rustc with sccache; hosted runners do not install it.
+  RUSTC_WRAPPER: ""
+
 jobs:
   # ─── 1. Verify tag matches Cargo.toml version ──────────────────────────────
   tag-check:
@@ -85,13 +89,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
         with:
           toolchain: 1.88.0
-          components: rustfmt, clippy
+          components: clippy
+      - name: Install the formatting toolchain
+        run: rustup toolchain install stable --profile minimal --component rustfmt
       - name: Format, lint and workspace tests
         run: |
-          cargo fmt --all -- --check
-          cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-          cargo test --workspace --all-targets --locked
-          cargo test --manifest-path crates/kepr-pam/Cargo.toml --locked
+          cargo +stable fmt --all -- --check
+          cargo +1.88.0 clippy --workspace --all-targets --all-features --locked -- -D warnings
+          cargo +1.88.0 test --workspace --all-targets --locked
+          cargo +1.88.0 test --manifest-path crates/kepr-pam/Cargo.toml --locked
       - name: Install pinned cargo-audit
         run: cargo install cargo-audit --locked --version 0.22.2
       - name: Audit release lockfiles against current advisories

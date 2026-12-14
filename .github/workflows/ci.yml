@@ -13,6 +13,8 @@ permissions:
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+  # .cargo/config.toml wraps rustc with sccache; hosted runners do not install it.
+  RUSTC_WRAPPER: ""
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -150,6 +152,8 @@ jobs:
       - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
 
       - name: cargo fmt --check
+        # Formatting is a property of the pinned stable rustfmt, not the MSRV.
+        if: matrix.toolchain == 'stable'
         run: cargo fmt --all -- --check
 
       - name: cargo clippy -D warnings
