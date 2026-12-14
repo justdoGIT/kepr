@@ -11,4 +11,4 @@ on:
 jobs:
   semgrep:
     runs-on: ci-standard
-    uses: https://forgejo.kepr.dev/justdoGIT/ci-templates/.forgejo/workflows/reusable-code-scan.yml@1c96fd261aac57dca9471906d02af8fe643b809c
+    uses: https://forgejo.kepr.dev/justdoGIT/ci-templates/.forgejo/workflows/reusable-code-scan.yml@16c1b2b56e553f70a12af766d2552e599f9c23bb
