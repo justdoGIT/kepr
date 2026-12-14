@@ -226,9 +226,18 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// A policy that only allows first-party providers, whatever the shipped
+    /// default permits: restricted repositories are the case this test covers.
+    fn first_party_policy() -> PrivacyPolicy {
+        let mut p = PrivacyPolicy::default();
+        p.allowed_providers
+            .retain(|name| matches!(name.as_str(), "anthropic" | "openai"));
+        p
+    }
+
     #[test]
     fn policy_and_provider_eligibility_checks() {
-        let p = PrivacyPolicy::default();
+        let p = first_party_policy();
         assert!(p.strict);
         for ok in [
             "anthropic",
@@ -256,7 +265,7 @@ mod tests {
     fn restricted_repo_hook_and_route_filtering() {
         let p = PrivacyPolicy {
             restricted_repos: vec!["dev-setup".into()],
-            ..PrivacyPolicy::default()
+            ..first_party_policy()
         };
         let tmp = tempfile::tempdir().unwrap();
         let dev = tmp.path().join("dev-setup");

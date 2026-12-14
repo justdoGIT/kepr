@@ -3,6 +3,12 @@ use std::io::{Read, Write};
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 
+fn runtime_dir() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    dir
+}
+
 fn inputs(runtime: &Path, wayland: &str) -> Inputs {
     Inputs {
         runtime: Some(runtime.display().to_string()),
@@ -15,7 +21,7 @@ fn inputs(runtime: &Path, wayland: &str) -> Inputs {
 
 #[test]
 fn wayland_relative_and_absolute_paths_import_only_the_selected_endpoint() {
-    let runtime = tempfile::tempdir().unwrap();
+    let runtime = runtime_dir();
     let socket = runtime.path().join("wayland-7");
     let _listener = UnixListener::bind(&socket).unwrap();
     let _bus = UnixListener::bind(runtime.path().join("bus")).unwrap();
@@ -45,7 +51,7 @@ fn wayland_relative_and_absolute_paths_import_only_the_selected_endpoint() {
 
 #[test]
 fn invalid_wayland_paths_permissions_and_hidden_services_are_refused() {
-    let runtime = tempfile::tempdir().unwrap();
+    let runtime = runtime_dir();
     let socket = runtime.path().join("wayland-7");
     let _listener = UnixListener::bind(&socket).unwrap();
     for value in [
@@ -108,7 +114,7 @@ fn invalid_wayland_paths_permissions_and_hidden_services_are_refused() {
 
 #[test]
 fn replaced_socket_identity_is_not_forwarded() {
-    let runtime = tempfile::tempdir().unwrap();
+    let runtime = runtime_dir();
     let socket = runtime.path().join("wayland-0");
     let first = UnixListener::bind(&socket).unwrap();
     let display =
