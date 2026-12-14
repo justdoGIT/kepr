@@ -143,11 +143,21 @@ fips = ["dep:aws-lc-rs", "kepr-core/fips"]
 
 # Never built (`cfg(any())` matches no target): it only puts the FIPS
 # module's build dependencies into Cargo.lock, so CI's `aws-lc-rs/fips`
-# build uses pinned versions instead of resolving fresh ones. Resolved
-# fresh, aws-lc-fips-sys 0.14.3's bindgen 0.73 got syn 2 next to
-# prettyplease 0.3 (syn 3) and failed to compile.
+# build uses pinned versions instead of resolving fresh ones.
+#
+# The lock also holds versions the MSRV job cannot take yet: aes 0.9.3,
+# ml-kem 0.3.5 and keccak 0.2.3 raise their `rust-version` to 1.89
+# while CI still builds on 1.88. Dependabot and Renovate skip them.
+#
+# bindgen 0.73.1+ accepts `syn >=2,<4` and `prettyplease >=0.2.7,<0.4`,
+# so the resolver can pair it with syn 3 while prettyplease 0.2 pulls
+# syn 2; the pair then fails to type-check (`syn::file::File` does not
+# implement `syn::parse_quote::ParseQuote`). bindgen 0.73.0 requires
+# syn 3 and prettyplease 0.3 requires syn 3, so pin both to one syn.
 [target.'cfg(any())'.dependencies]
 aws-lc-rs = { version = "1.18", features = ["fips"] }
+bindgen = "=0.73.0"
+prettyplease = "=0.3.0"
 
 [dev-dependencies]
 # Property-based testing. Keeps the random-shrinking corpus outside git
