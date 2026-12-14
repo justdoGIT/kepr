@@ -15,7 +15,7 @@ on:
 jobs:
   performance:
     runs-on: ci-rust
-    uses: https://forgejo.kepr.dev/justdoGIT/ci-templates/.forgejo/workflows/reusable-performance.yml@1c96fd261aac57dca9471906d02af8fe643b809c
+    uses: https://forgejo.kepr.dev/justdoGIT/ci-templates/.forgejo/workflows/reusable-performance.yml@16c1b2b56e553f70a12af766d2552e599f9c23bb
     with:
       runs_on: ci-rust
       runner_label: ci-rust
