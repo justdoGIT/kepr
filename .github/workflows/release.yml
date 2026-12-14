@@ -166,7 +166,7 @@ jobs:
       - name: cargo build --release (no network)
         run: |
           set -euo pipefail
-          sudo unshare --net -- setpriv --reuid="$(id -u)" --regid="$(id -g)" --clear-groups --no-new-privs --inh-caps=-all --bounding-set=-all env PATH="$PATH" HOME="$HOME" CARGO_NET_OFFLINE=true sh -c '! curl -fsS --max-time 5 https://index.crates.io/config.json && ! sudo -n true && cargo build --release --frozen --bins && cargo build --release --frozen -p kepr-gate && cargo build --release --frozen --manifest-path crates/kepr-pam/Cargo.toml --target-dir target/pam'
+          sudo unshare --net -- setpriv --reuid="$(id -u)" --regid="$(id -g)" --clear-groups --no-new-privs --inh-caps=-all --bounding-set=-all env PATH="$PATH" HOME="$HOME" RUSTC_WRAPPER= CARGO_NET_OFFLINE=true sh -c '! curl -fsS --max-time 5 https://index.crates.io/config.json && ! sudo -n true && cargo build --release --frozen --bins && cargo build --release --frozen -p kepr-gate && cargo build --release --frozen --manifest-path crates/kepr-pam/Cargo.toml --target-dir target/pam'
 
       # Build scripts could write anywhere the runner user can: the checked
       # out tree, or a cargo config in the home directory that the

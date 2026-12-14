@@ -2,7 +2,7 @@
 name = "kepr"
 version = "0.5.2"
 edition = "2021"
-rust-version = "1.88"
+rust-version = "1.88.0"
 description = "Per-user credential manager with a root daemon backend"
 license = "MIT OR Apache-2.0"
 readme = "README.md"
