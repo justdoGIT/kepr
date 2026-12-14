@@ -2,32 +2,10 @@
 
 use crate::cli_activity::CliActivity;
 use crate::cli_aws::AwsFlags;
-use crate::cli_mode;
+use crate::cli_mode::{self, command_needs_name, option_name};
 use kepr_core::generate::GenKind;
 
 pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
-
-fn option_name(token: &str) -> &str {
-    if token == "--" {
-        token
-    } else {
-        token.strip_prefix("--").unwrap_or(token)
-    }
-}
-
-fn command_needs_name(command: &CliActivity) -> bool {
-    matches!(
-        command.as_str(),
-        "set"
-            | "get"
-            | "delete"
-            | "rotate"
-            | "sync-push"
-            | "sync-pull"
-            | "fido2-register"
-            | "protect-agent"
-    )
-}
 
 pub struct Args {
     pub command: CliActivity,
@@ -73,10 +51,19 @@ pub struct Args {
     pub session: crate::cli_session::SessionFlags,
 }
 
-pub fn parse_args() -> Result<Args, String> {
-    let raw: Vec<String> = std::env::args().collect();
-    cli_mode::init_from_argv(&raw);
-    parse_args_from(&raw)
+pub fn parse_args(raw: &[String]) -> Result<Args, String> {
+    cli_mode::init_from_argv(raw);
+    parse_args_from(raw)
+}
+
+/// The core parser owns a full verification. The audit group owns anchored
+/// verification and the other audit subcommands.
+pub fn unanchored_audit_verify(args: &[String]) -> bool {
+    let mut words = args
+        .iter()
+        .map(String::as_str)
+        .filter(|arg| !matches!(option_name(arg), "json" | "color" | "no-color"));
+    words.next() == Some("verify") && words.next().is_none()
 }
 
 fn parse_args_from(raw: &[String]) -> Result<Args, String> {
@@ -139,10 +126,16 @@ fn parse_args_from(raw: &[String]) -> Result<Args, String> {
     }
 
     let command_verb = raw.get(i).ok_or("no command — try: kepr help")?;
-    let command = CliActivity::parse(command_verb)?;
-    i += 1;
+    let command = if command_verb == "audit" && unanchored_audit_verify(&raw[i + 1..]) {
+        json |= raw[i + 1..].iter().any(|arg| option_name(arg) == "json");
+        i = raw.len();
+        CliActivity::parse("audit-verify")?
+    } else {
+        i += 1;
+        CliActivity::parse(command_verb)?
+    };
 
-    if command_needs_name(&command) && i < raw.len() && !raw[i].starts_with('-') {
+    if command_needs_name(command.as_str()) && i < raw.len() && !raw[i].starts_with('-') {
         name = Some(raw[i].to_uppercase());
         i += 1;
     }

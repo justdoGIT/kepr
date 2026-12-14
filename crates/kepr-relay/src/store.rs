@@ -8,9 +8,8 @@ use std::collections::HashMap;
 pub struct Limits {
     pub max_blob: usize,
     pub max_blobs: usize,
-    /// How many "already opened" markers are kept (they outlive their blob
-    /// until it would have expired, and a PUT / GET loop adds one per
-    /// round, so without a cap they grow without bound).
+    /// Maximum number of "already opened" markers. Each live blob reserves
+    /// one marker until expiry so fetching can always record that it opened.
     pub max_opened: usize,
     pub max_bytes: usize,
     pub max_ttl: u64,
@@ -94,17 +93,22 @@ impl Store {
         if ttl == 0 || ttl > l.max_ttl {
             return Put::BadTtl;
         }
+        let Some(expires) = now.checked_add(ttl) else {
+            return Put::BadTtl;
+        };
         if self.blobs.contains_key(id) || self.opened.contains_key(id) {
             return Put::Exists;
         }
+        let Some(bytes) = self.bytes.checked_add(data.len()) else {
+            return Put::Full;
+        };
         if self.blobs.len() >= l.max_blobs
-            || self.opened.len() >= l.max_opened
-            || self.bytes + data.len() > l.max_bytes
+            || self.blobs.len().saturating_add(self.opened.len()) >= l.max_opened
+            || bytes > l.max_bytes
         {
             return Put::Full;
         }
-        self.bytes += data.len();
-        let expires = now + ttl;
+        self.bytes = bytes;
         self.blobs.insert(id.to_string(), Blob { data, expires });
         Put::Stored
     }
@@ -112,12 +116,12 @@ impl Store {
     /// Fetch-and-delete.
     pub fn take(&mut self, id: &str, now: u64) -> Option<Vec<u8>> {
         self.sweep(now);
-        let b = self.blobs.remove(id)?;
+        let (id, b) = self.blobs.remove_entry(id)?;
         self.bytes -= b.data.len();
         if b.expires <= now {
             return None;
         }
-        self.opened.insert(id.to_string(), b.expires);
+        self.opened.insert(id, b.expires);
         Some(b.data)
     }
 
@@ -197,6 +201,42 @@ mod tests {
         assert_eq!(s.put(&id, vec![1], 3600, 20, &l), Put::Full);
         // They age out with the blob they replaced, then there is room.
         assert_eq!(s.put(&id, vec![1], 3600, 10 + 3601, &l), Put::Stored);
+    }
+
+    #[test]
+    fn live_blobs_reserve_tombstones_until_their_expiry() {
+        let limits = Limits {
+            max_opened: 2,
+            ..Limits::default()
+        };
+        let mut store = Store::default();
+        let other = "fedcba9876543210";
+        let third = "0987654321abcdef";
+        assert_eq!(store.put(ID, vec![1], 10, 1, &limits), Put::Stored);
+        assert_eq!(store.put(other, vec![2], 20, 1, &limits), Put::Stored);
+        assert_eq!(store.put(third, vec![3], 20, 1, &limits), Put::Full);
+        assert_eq!(store.take(ID, 2), Some(vec![1]));
+        assert_eq!(store.take(other, 2), Some(vec![2]));
+        assert_eq!(store.take(other, 2), None);
+        assert_eq!(store.put(third, vec![3], 20, 2, &limits), Put::Full);
+        assert_eq!(store.put(third, vec![3], 20, 11, &limits), Put::Stored);
+        assert_eq!(store.status(other, 11), Status::Opened);
+    }
+
+    #[test]
+    fn expiry_must_fit_the_clock() {
+        let limits = Limits {
+            max_ttl: u64::MAX,
+            ..Limits::default()
+        };
+        let mut store = Store::default();
+        assert_eq!(store.put(ID, vec![1], u64::MAX, 1, &limits), Put::BadTtl);
+        assert_eq!(store.status(ID, 1), Status::Unknown);
+        assert_eq!(
+            store.put(ID, vec![1], 1, u64::MAX - 1, &limits),
+            Put::Stored
+        );
+        assert_eq!(store.status(ID, u64::MAX), Status::Unknown);
     }
 
     #[test]

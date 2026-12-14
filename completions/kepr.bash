@@ -102,7 +102,7 @@ _kepr() {
 
     local GLOBAL_BARE='json color no-color version help'
     local GLOBAL_DASHED='--json --color --no-color --version --help -h --profile'
-    local CMDS='help set get list ls delete rm check lock unlock status exec doctor env rotate audit-verify sync-push sync-pull fido2-register fido2-list protect-agent panic mcp agent totp inject scan copy ssh ssh-agent history restore usage health import discover leaked record share recovery-kit workspace privacy endpoint vault recovery-key tag mv search trash ln dupes attach resolve strength device emergency break-glass escrow sync export folder quorum policy report audit alerts anomaly approvals canary aws github-app gcp grant checkout checkin shell ui systemd-cred keyring exe pki mount reauth batch serve passwd login-unlock pam-unlock pam-passwd secret-service secret'
+    local CMDS='help set get list ls delete rm check lock unlock status exec doctor env rotate audit sync-push sync-pull fido2-register fido2-list protect-agent panic mcp agent totp inject scan copy ssh ssh-agent history restore usage health import discover leaked record share recovery-kit workspace privacy endpoint vault recovery-key tag mv search trash ln dupes attach resolve strength device emergency break-glass escrow sync export folder quorum policy report alerts anomaly approvals canary aws github-app gcp grant checkout checkin shell ui systemd-cred keyring exe pki mount reauth batch serve passwd login-unlock pam-unlock pam-passwd secret-service secret'
     local HARNESSES='claude codex grok-cli aider omp grok gemini opencode cursor copilot'
     local PROVIDERS='anthropic openai fireworks moonshot venice agentrouter selora xai google mistral deepseek groq openrouter github git stripe npm gcloud docker cloudflare aws-bedrock azure-openai'
 
@@ -132,7 +132,7 @@ _kepr() {
         --workspace|--dir|--output|-o)
             _kepr_dirs "$cur"
             return ;;
-        --hook|-i|--input|--manifest|--file|--policy)
+        --hook|-i|--input|--manifest|--file|--policy|--anchor|--state)
             _kepr_filedir "$cur"
             return ;;
         --socket)
@@ -214,7 +214,7 @@ _kepr() {
             continue
         fi
         case "${words[j]}" in
-            --for|--workspace|--workspace-session|--dir|--output|-o|--hook|-i|--input|--manifest|--file|--policy|--socket|--security-preset|--preset|--gen-kind|gen-kind|--type|--format|--size|--env|env|--memfd|memfd|--merge|--folder|--tag|--approve|--ttl|ttl|--clear|--days|--port|--max-requests|--max-tokens|--rate|--max-requests-day|--max-tokens-day|-n|--comment|--prefix|--label|--collection|--host|--version|--stage|value|--value|-v|url|--url)
+            --for|--workspace|--workspace-session|--dir|--output|-o|--hook|-i|--input|--manifest|--file|--policy|--anchor|--state|--socket|--security-preset|--preset|--gen-kind|gen-kind|--type|--format|--size|--env|env|--memfd|memfd|--merge|--folder|--tag|--approve|--ttl|ttl|--clear|--days|--port|--max-requests|--max-tokens|--rate|--max-requests-day|--max-tokens-day|-n|--comment|--prefix|--label|--collection|--host|--version|--stage|value|--value|-v|url|--url)
                 skip_next=1
                 ;;
             --*)
@@ -456,7 +456,7 @@ _kepr() {
 
         secret-service)
             if (( pos_count == 0 )); then
-                _kepr_compgen "run takeover status import log policy restore help" "$cur"
+                _kepr_compgen "run takeover status import log policy policy-check restore help" "$cur"
                 return
             fi
             case "${pos[0]}" in
@@ -468,11 +468,20 @@ _kepr() {
                     _kepr_compgen "--dry-run --overwrite --json --color --no-color --help" "$cur" ;;
                 log)
                     _kepr_compgen "-n --json --color --no-color --help" "$cur" ;;
-                policy)
+                policy-check)
                     if (( pos_count == 1 )); then
-                        _kepr_compgen "check" "$cur"
-                    elif (( pos_count == 2 )); then
                         _kepr_filedir "$cur"
+                    elif (( pos_count == 2 )); then
+                        _kepr_compgen "read write search" "$cur"
+                    fi
+                    ;;
+                policy)
+                    if [[ "${pos[1]:-}" == check ]]; then
+                        if (( pos_count == 2 )); then
+                            _kepr_filedir "$cur"
+                        elif (( pos_count == 3 )); then
+                            _kepr_compgen "read write search" "$cur"
+                        fi
                     fi
                     ;;
                 *)
@@ -720,13 +729,26 @@ _kepr() {
 
         share)
             if (( pos_count == 0 )); then
-                _kepr_compgen "key send receive help" "$cur"
+                _kepr_compgen "key send receive open check report contact-add contact-ls contact-rm help" "$cur"
             fi
             ;;
 
         sync)
             if (( pos_count == 0 )); then
-                _kepr_compgen "status push pull help" "$cur"
+                _kepr_compgen "push import remote-add remote-ls remote-rm now help" "$cur"
+            fi
+            ;;
+
+        audit)
+            if (( pos_count == 0 )); then
+                _kepr_compgen "verify anchor forward help" "$cur"
+            else
+                case "${pos[0]}" in
+                    verify)
+                        _kepr_compgen "--anchor --json --color --no-color" "$cur" ;;
+                    anchor|forward)
+                        _kepr_compgen "--to --once --interval --state --json --color --no-color" "$cur" ;;
+                esac
             fi
             ;;
 

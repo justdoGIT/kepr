@@ -1,42 +1,11 @@
 // audit_chain.rs — append-only hash-chained audit log.
 //
-// Phase 2 δ. Closes the public-review tamper-evidence finding: the
-// existing journald-backed audit pipeline is correct (see
-// `audit::log`) but every entry is deletable by root, and root is
-// the daemon's own uid. A hash-chained file owned by the daemon
-// gives reviewers a way to detect deletions and edits after the
-// fact:
-//
-//   H_n = SHA-256(H_{n-1} || canonical_event_bytes_n)
-//
-// The genesis hash H_0 is 32 zero bytes. Each on-disk line carries
-// its own `hash` and `prev_hash` so the file is self-describing —
-// `verify` walks it, recomputes each H_n, and asserts equality.
-// Any tampering — deletion, reorder, edit, fabrication — breaks
-// either the H_n recomputation OR the prev_hash continuity, so the
-// verifier rejects.
-//
-// What this PR ships: the chain primitives. `AuditChain::open` +
-// `append` + `verify`, with full unit-test coverage of the success
-// path AND every tamper shape (edit, delete, reorder, insert). The
-// integration into `audit::log` and the `kepr audit verify` CLI
-// command are deliberate follow-ups so each PR stays under the
-// 350-LOC ceiling and the chain primitives can be reasoned about
-// in isolation.
-//
-// Concurrency: a single `Mutex<ChainState>` serialises appends
-// within the daemon process. The kernel-level `O_APPEND` is belt-
-// and-braces in case a future PR adds an alternative writer; the
-// in-process Mutex is the contract today (only the daemon writes).
-//
-// File-format choice: one JSON object per line. Append-friendly
-// (no trailing-comma JSON-array headache), grep-friendly for
-// post-mortem ops, and serde round-trips cleanly via
-// `serde_json::from_str` per line.
+// Each JSONL record hashes its predecessor's digest and its canonical
+// event bytes. The singleton daemon and the chain mutex serialize writes.
 
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -85,74 +54,66 @@ pub(crate) struct CanonicalEvent<'a> {
     pub(crate) result: &'a str,
 }
 
-/// Live chain handle. `state` holds the in-memory head + next seq.
-/// One per audit-log file; the daemon constructs exactly one at
-/// startup.
+/// The daemon holds one live chain per state directory.
 #[derive(Debug)]
 pub struct AuditChain {
-    pub path: PathBuf,
-    pub state: Mutex<ChainState>,
+    path: PathBuf,
+    file: File,
+    device: u64,
+    inode: u64,
+    state: Mutex<ChainState>,
 }
 
-/// In-memory chain state. Exported for recovery reconstruction.
-#[derive(Debug, Clone)]
-pub struct ChainState {
-    /// Hex-encoded hash of the most recent committed entry. Set to
-    /// `ZERO_HASH` for an empty chain. Updated under the Mutex on
-    /// every successful `append`.
-    pub last_hash: String,
-    /// Next sequence number to issue. Starts at 1 for an empty
-    /// chain; advances by 1 per `append`. Persisted implicitly
-    /// (every entry carries its `seq`); reloaded on `open`.
-    pub next_seq: u64,
+#[derive(Debug)]
+struct ChainState {
+    last_hash: String,
+    next_seq: u64,
+    end_offset: u64,
+    append_failed: bool,
 }
 
 impl AuditChain {
-    /// Construct a chain from recovered state (for audit recovery).
-    pub fn from_recovered_state(
-        path: PathBuf,
-        last_hash: String,
-        next_seq: u64,
-    ) -> Self {
-        Self {
-            path,
-            state: Mutex::new(ChainState { last_hash, next_seq }),
-        }
-    }
-
-    /// Open the chain at `path`. If the file exists, walks it to
-    /// recover the in-memory head + next-seq state. If the file
-    /// is absent, starts with the genesis state. A malformed or
-    /// tampered existing file is a hard error — the daemon
-    /// should refuse to start rather than silently begin a fresh
-    /// chain on top of corruption.
-    ///
-    /// Start-up verifies only what was appended since the last start
-    /// (`audit_checkpoint`); `kepr audit-verify` and
-    /// `KEPR_AUDIT_FULL_VERIFY=1` walk the whole file.
+    /// Recover the chain head from the latest usable startup checkpoint.
+    /// A full walk can be forced with `KEPR_AUDIT_FULL_VERIFY=1`.
     pub fn open(path: PathBuf) -> Result<Self, String> {
-        let state = match fs::metadata(&path) {
-            Ok(_) => {
-                // Existing file — verify and recover state from it.
-                drop_torn_tail(&path)?;
-                let start = crate::audit_checkpoint::usable(&path);
-                let report = Self::verify_from(&path, start.as_ref())?;
-                crate::audit_checkpoint::save(&path, &report, start.as_ref());
-                ChainState {
-                    last_hash: report.last_hash,
-                    next_seq: report.entries as u64 + 1,
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => ChainState {
-                last_hash: ZERO_HASH.to_string(),
-                next_seq: 1,
-            },
-            Err(e) => return Err(format!("audit chain stat: {e}")),
-        };
+        let file = crate::audit_chain_recovery::open_file(&path)?;
+        let metadata = file
+            .metadata()
+            .map_err(|e| format!("audit chain stat: {e}"))?;
+        let report = crate::audit_chain_recovery::recover(&path, &file, metadata.len())?;
         Ok(Self {
             path,
-            state: Mutex::new(state),
+            file,
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            state: Mutex::new(ChainState {
+                last_hash: report.last_hash,
+                next_seq: report.entries as u64 + 1,
+                end_offset: report.end_offset,
+                append_failed: false,
+            }),
         })
+    }
+
+    /// Readers can scan the committed prefix without holding the writer lock.
+    pub fn snapshot_len(&self, path: &Path, file: &File) -> io::Result<Option<u64>> {
+        if self.path != path {
+            return Ok(None);
+        }
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("audit chain mutex poisoned"))?;
+        if state.append_failed || self.changed(&file.metadata()?, state.end_offset) {
+            return Err(io::Error::other("audit chain changed or requires recovery"));
+        }
+        Ok(Some(state.end_offset))
+    }
+
+    fn changed(&self, metadata: &fs::Metadata, end_offset: u64) -> bool {
+        metadata.dev() != self.device
+            || metadata.ino() != self.inode
+            || metadata.len() != end_offset
     }
 
     /// Append a new event to the chain. Computes the new hash
@@ -172,6 +133,14 @@ impl AuditChain {
             .state
             .lock()
             .map_err(|_| "audit chain mutex poisoned")?;
+        if state.append_failed {
+            return Err("audit chain requires recovery".into());
+        }
+        let metadata = fs::metadata(&self.path).map_err(|e| format!("audit chain stat: {e}"))?;
+        if self.changed(&metadata, state.end_offset) {
+            state.append_failed = true;
+            return Err("audit chain changed outside the daemon".into());
+        }
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -203,43 +172,49 @@ impl AuditChain {
         let mut line =
             serde_json::to_string(&entry).map_err(|e| format!("serialize entry: {e}"))?;
         line.push('\n');
-
-        // Ensure the parent dir exists. The daemon's StateDirectory
-        // creates /var/lib/kepr/ at 0700 before this runs in
-        // production; the create-on-demand here makes tests usable
-        // against a tempdir without pre-creating it.
-        if let Some(parent) = self.path.parent() {
-            if !parent.exists() {
-                fs::create_dir_all(parent).map_err(|e| format!("create audit dir: {e}"))?;
-            }
+        if line.len() > crate::audit_verify::MAX_LINE {
+            return Err("audit record too large".into());
         }
 
-        // Open with O_APPEND + 0o640 so a fresh inode lands at
-        // group-readable mode (the daemon's own group, not kepr-
-        // group). This matches the master.key + cred-versions.json
-        // pattern and keeps the file out of `kepr`-group reach.
-        let mut f = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o640)
-            .open(&self.path)
-            .map_err(|e| format!("open audit chain: {e}"))?;
-        let before = f.metadata().map(|m| m.len()).ok();
-        if let Err(e) = f.write_all(line.as_bytes()) {
-            // A partial line (disk full) would make the next append land
-            // after garbage and the chain unreadable: cut it off.
-            if let Some(len) = before {
-                let _ = f.set_len(len);
+        let mut file = &self.file;
+        if let Err(error) = file
+            .write_all(line.as_bytes())
+            .and_then(|_| file.sync_all())
+        {
+            if let Err(rollback) = crate::audit_chain_recovery::rollback(
+                &self.path,
+                file,
+                state.end_offset,
+                line.len(),
+            ) {
+                state.append_failed = true;
+                return Err(format!(
+                    "write audit chain: {error}; rollback failed: {rollback}"
+                ));
             }
-            return Err(format!("write audit chain: {e}"));
+            return Err(format!("write audit chain: {error}"));
         }
-        // Update in-memory state ONLY after the disk write
-        // succeeds. If the write failed we'd want a retry to
-        // re-emit the same seq + prev_hash; advancing in-memory
-        // state on a failed write would skip a seq number.
         state.last_hash = new_hash;
         state.next_seq += 1;
+        state.end_offset += line.len() as u64;
         Ok(())
+    }
+}
+
+impl ChainEntry {
+    pub(crate) fn computed_hash(&self) -> Result<String, String> {
+        let canonical = CanonicalEvent {
+            seq: self.seq,
+            timestamp_unix: self.timestamp_unix,
+            op: &self.op,
+            name: self.name.as_deref(),
+            uid: self.uid,
+            username: &self.username,
+            result: &self.result,
+        };
+        let bytes =
+            serde_json::to_vec(&canonical).map_err(|e| format!("canonicalise event: {e}"))?;
+        compute_hash(&self.prev_hash, &bytes)
     }
 }
 
@@ -258,26 +233,11 @@ fn hex_decode(s: &str) -> Result<Vec<u8>, String> {
     hex::decode(s).map_err(|e| format!("bad hex: {e}"))
 }
 
-/// A crash mid-append leaves a last line with no newline. It never
-/// verified (the write didn't finish), so drop it instead of refusing
-/// to start; every complete line is still checked by `verify`.
-fn drop_torn_tail(path: &Path) -> Result<(), String> {
-    let data = fs::read(path).map_err(|e| format!("read audit chain: {e}"))?;
-    if data.last().is_none_or(|b| *b == b'\n') {
-        return Ok(());
-    }
-    let keep = data.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
-    eprintln!("[kepr-daemon] audit chain: dropping a torn last line (incomplete write)");
-    OpenOptions::new()
-        .write(true)
-        .open(path)
-        .and_then(|f| f.set_len(keep as u64))
-        .map_err(|e| format!("repair audit chain: {e}"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::PermissionsExt;
 
     fn fresh_chain() -> (AuditChain, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
@@ -287,17 +247,104 @@ mod tests {
     }
 
     #[test]
-    fn a_torn_last_line_is_dropped_on_open() {
+    fn a_torn_tail_is_preserved_before_repairing_the_checkpointed_chain() {
         let (chain, dir) = fresh_chain();
         chain.append("set", Some("A"), 1, "u", "ok").unwrap();
-        chain.append("set", Some("B"), 1, "u", "ok").unwrap();
         let path = dir.path().join("audit.log");
-        let mut f = OpenOptions::new().append(true).open(&path).unwrap();
-        f.write_all(b"{\"seq\":3,\"timest").unwrap();
-        drop(f);
+        let chain = AuditChain::open(path.clone()).unwrap();
+        assert!(crate::audit_checkpoint::usable(&path).is_some());
+        chain.append("set", Some("B"), 1, "u", "ok").unwrap();
+        let committed = fs::read(&path).unwrap();
+        let torn = b"{\"seq\":3,\"name\":\"\xc3";
+        OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(torn)
+            .unwrap();
+        assert!(AuditChain::verify(&path)
+            .unwrap_err()
+            .contains("incomplete"));
         let reopened = AuditChain::open(path.clone()).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), committed);
+        let evidence = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("audit.log.torn-")
+            })
+            .unwrap();
+        assert_eq!(fs::read(&evidence).unwrap(), torn);
+        assert_eq!(fs::metadata(evidence).unwrap().mode() & 0o077, 0);
         reopened.append("get", Some("A"), 1, "u", "ok").unwrap();
         assert_eq!(AuditChain::verify(&path).unwrap().entries, 3);
+    }
+
+    #[test]
+    fn live_rollback_preserves_the_partial_append_and_committed_prefix() {
+        let (chain, dir) = fresh_chain();
+        chain.append("set", Some("A"), 1, "u", "ok").unwrap();
+        let path = dir.path().join("audit.log");
+        let committed = fs::read(&path).unwrap();
+        let end = committed.len() as u64;
+        let partial = b"{\"seq\":2,";
+        (&chain.file).write_all(partial).unwrap();
+        crate::audit_chain_recovery::rollback(&path, &chain.file, end, 128).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), committed);
+        let digest = crate::daemon_eco::cipher::sha256(&[partial]);
+        let evidence = dir
+            .path()
+            .join(format!("audit.log.torn-{end}-{}", hex::encode(digest)));
+        assert_eq!(fs::read(evidence).unwrap(), partial);
+        chain.append("get", Some("A"), 1, "u", "ok").unwrap();
+        assert_eq!(AuditChain::verify(&path).unwrap().entries, 2);
+    }
+
+    #[test]
+    fn committed_snapshot_excludes_later_appends() {
+        let (chain, _dir) = fresh_chain();
+        chain.append("set", None, 1, "u", "ok").unwrap();
+        let file = File::open(&chain.path).unwrap();
+        let end = chain.snapshot_len(&chain.path, &file).unwrap().unwrap();
+        chain.append("get", None, 1, "u", "ok").unwrap();
+        let (report, tail) = crate::audit_verify::scan(&file, end, None, false, |_| {}).unwrap();
+        assert_eq!(report.entries, 1);
+        assert!(tail.is_none());
+    }
+
+    #[test]
+    fn a_complete_corrupt_record_prevents_tail_repair() {
+        let (chain, dir) = fresh_chain();
+        chain.append("set", Some("A"), 1, "u", "ok").unwrap();
+        let path = dir.path().join("audit.log");
+        let mut original = fs::read(&path).unwrap();
+        original.extend_from_slice(b"invalid\n{\"seq\":3");
+        fs::write(&path, &original).unwrap();
+        assert!(AuditChain::open(path.clone())
+            .unwrap_err()
+            .contains("parse chain"));
+        assert_eq!(fs::read(path).unwrap(), original);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn append_refuses_a_replacement_even_at_the_same_length() {
+        let (chain, dir) = fresh_chain();
+        chain.append("set", None, 1, "u", "ok").unwrap();
+        let path = dir.path().join("audit.log");
+        let old = dir.path().join("old.log");
+        fs::rename(&path, &old).unwrap();
+        let before = fs::read(&old).unwrap();
+        fs::write(&path, &before).unwrap();
+        assert!(chain
+            .append("get", None, 1, "u", "ok")
+            .unwrap_err()
+            .contains("changed"));
+        assert_eq!(fs::read(path).unwrap(), before);
+        assert_eq!(fs::read(old).unwrap(), before);
     }
 
     #[test]
@@ -486,8 +533,7 @@ mod tests {
     }
 
     #[test]
-    fn append_uses_0640_mode() {
-        use std::os::unix::fs::PermissionsExt;
+    fn audit_file_uses_0640_mode() {
         // The production code opens with .mode(0o640). The test
         // process may have a restrictive umask that would strip
         // group bits (e.g. 0o077 → file lands at 0o600).

@@ -8,6 +8,7 @@ mod alias;
 mod diff;
 mod dupes;
 pub mod files;
+mod helper;
 mod organize;
 mod pattern;
 mod search;
@@ -31,8 +32,29 @@ pub use trash::handle_rm;
 /// The expiry sweeper's hook: purge old trash entries.
 pub use trash::sweep as sweep_trash;
 
-pub fn dispatch(uid: u32, _peer_pid: i32, username: &str, r: StoreRequest) -> Response {
+pub fn dispatch(uid: u32, peer_pid: i32, username: &str, r: StoreRequest) -> Response {
     match r {
+        StoreRequest::HelperLookup { name } => {
+            helper::handle(uid, peer_pid, username, &name, helper::Operation::Lookup)
+        }
+        StoreRequest::HelperSet {
+            name,
+            expected,
+            value,
+        } => helper::handle(
+            uid,
+            peer_pid,
+            username,
+            &name,
+            helper::Operation::Set(expected.as_ref(), &value),
+        ),
+        StoreRequest::HelperErase { name, expected } => helper::handle(
+            uid,
+            peer_pid,
+            username,
+            &name,
+            helper::Operation::Erase(&expected),
+        ),
         StoreRequest::Organize {
             name,
             add_tags,

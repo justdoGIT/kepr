@@ -175,7 +175,7 @@ pub fn import(entries: Vec<(&'static str, Entry)>, o: &Opts) -> Response {
     };
     if rules.is_empty() {
         let all = entries.into_iter().map(|(_, e)| e).collect();
-        return crate::cli_import::import_entries(all, o, None);
+        return crate::cli_import::import_discovered(all, o);
     }
     let (now, plan, ignored, declined) = sort(&rules, entries, &mut ask_terminal);
     crate::cli_ui::info(&format!(
@@ -185,10 +185,10 @@ pub fn import(entries: Vec<(&'static str, Entry)>, o: &Opts) -> Response {
     let mut resp = Response::Pong;
     if !now.is_empty() {
         let yes = Opts { yes: true, ..*o };
-        resp = crate::cli_import::import_entries(now, &yes, None);
+        resp = crate::cli_import::import_discovered(now, &yes);
     }
     if !plan.is_empty() {
-        let r = crate::cli_import::import_entries(plan, o, None);
+        let r = crate::cli_import::import_discovered(plan, o);
         if resp.is_success() {
             resp = r;
         }

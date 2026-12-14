@@ -146,16 +146,46 @@ fn call_tool(backend: &mut dyn Backend, name: &str, args: &Value) -> Value {
     }
 }
 
-/// Handle one JSON-RPC message; `None` for notifications.
-pub fn handle(backend: &mut dyn Backend, msg: &Value) -> Option<Value> {
-    let id = msg.get("id")?.clone();
+#[derive(Default, PartialEq, Eq)]
+enum Lifecycle {
+    #[default]
+    New,
+    AwaitingNotification,
+    Ready,
+}
+
+/// Dispatch within one stdio connection. Notifications receive no reply.
+fn handle(lifecycle: &mut Lifecycle, backend: &mut dyn Backend, msg: &Value) -> Option<Value> {
     let method = msg
         .get("method")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let params = msg.get("params").cloned().unwrap_or(Value::Null);
+    let version_ok = msg.get("jsonrpc").and_then(Value::as_str) == Some("2.0");
+    let Some(id) = msg.get("id") else {
+        if version_ok
+            && method == "notifications/initialized"
+            && *lifecycle == Lifecycle::AwaitingNotification
+        {
+            *lifecycle = Lifecycle::Ready;
+        }
+        return None;
+    };
+    let valid_id = id.is_string() || id.is_number();
+    let error = |code, message| {
+        Some(
+            json!({"jsonrpc": "2.0", "id": if valid_id { id } else { &Value::Null }, "error": {"code": code, "message": message}}),
+        )
+    };
+    if !version_ok || !valid_id || method.is_empty() {
+        return error(-32600, "invalid request");
+    }
+    let params = msg.get("params").unwrap_or(&Value::Null);
     let result = match method {
         "initialize" => {
+            if *lifecycle != Lifecycle::New {
+                return error(-32600, "session has already been initialized");
+            }
+            *lifecycle = Lifecycle::AwaitingNotification;
             let asked = params
                 .get("protocolVersion")
                 .and_then(Value::as_str)
@@ -171,6 +201,9 @@ pub fn handle(backend: &mut dyn Backend, msg: &Value) -> Option<Value> {
             })
         }
         "ping" => json!({}),
+        "tools/list" | "tools/call" if *lifecycle != Lifecycle::Ready => {
+            return error(-32002, "MCP session is not initialized");
+        }
         "tools/list" => json!({"tools": tools(backend.config())}),
         "tools/call" => {
             let name = params
@@ -183,11 +216,7 @@ pub fn handle(backend: &mut dyn Backend, msg: &Value) -> Option<Value> {
                 params.get("arguments").unwrap_or(&Value::Null),
             )
         }
-        _ => {
-            return Some(
-                json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "method not found"}}),
-            )
-        }
+        _ => return error(-32601, "method not found"),
     };
     Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))
 }
@@ -276,6 +305,7 @@ pub fn cmd_mcp() -> Response {
     let stdin = std::io::stdin();
     let mut out = std::io::stdout();
     let mut input = stdin.lock();
+    let mut lifecycle = Lifecycle::default();
     loop {
         let line = match io::read_frame(&mut input) {
             Ok(Some(line)) => line,
@@ -290,7 +320,7 @@ pub fn cmd_mcp() -> Response {
             continue;
         }
         let reply = match serde_json::from_str::<Value>(&line) {
-            Ok(msg) => handle(&mut backend, &msg),
+            Ok(msg) => handle(&mut lifecycle, &mut backend, &msg),
             Err(_) => Some(
                 json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "parse error"}}),
             ),
@@ -350,6 +380,7 @@ mod tests {
 
     fn rpc(b: &mut Fake, method: &str, params: Value) -> Value {
         handle(
+            &mut Lifecycle::Ready,
             b,
             &json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}),
         )
@@ -359,13 +390,31 @@ mod tests {
     #[test]
     fn initialize_and_list_tools() {
         let mut b = Fake::default();
-        let r = rpc(
+        let mut lifecycle = Lifecycle::default();
+        let r = handle(
+            &mut lifecycle,
             &mut b,
-            "initialize",
-            json!({"protocolVersion": "2025-03-26"}),
-        );
+            &json!({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {"protocolVersion": "2025-03-26"}
+            }),
+        )
+        .unwrap();
         assert_eq!(r["result"]["protocolVersion"], "2025-03-26");
-        let r = rpc(&mut b, "tools/list", json!({}));
+        assert!(handle(
+            &mut lifecycle,
+            &mut b,
+            &json!({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        )
+        .is_none());
+        let r = handle(
+            &mut lifecycle,
+            &mut b,
+            &json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/list"
+            }),
+        )
+        .unwrap();
         let names: Vec<&str> = r["result"]["tools"]
             .as_array()
             .unwrap()
@@ -373,11 +422,6 @@ mod tests {
             .map(|t| t["name"].as_str().unwrap())
             .collect();
         assert_eq!(names, vec!["list_secrets", "call_api", "db_query"]);
-        assert!(handle(
-            &mut b,
-            &json!({"jsonrpc": "2.0", "method": "notifications/initialized"})
-        )
-        .is_none());
         assert_eq!(rpc(&mut b, "nope", json!({}))["error"]["code"], -32601);
     }
 

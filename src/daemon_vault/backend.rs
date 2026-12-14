@@ -117,15 +117,23 @@ impl ImageBackend {
             v.verify(&epoch_key(&img.header.image_id), img.header.epoch)
                 .map_err(|e| format!("vault image refused: {e}"))?;
         }
-        self.record_epoch(&img);
+        self.record_epoch(&img)?;
         Ok(Open { img, index: None })
     }
 
-    pub(super) fn record_epoch(&self, img: &VaultImage) {
+    pub(super) fn record_epoch(&self, img: &VaultImage) -> Result<(), String> {
         if let Some(v) = &self.versions {
-            if let Err(e) = v.raise(&epoch_key(&img.header.image_id), img.header.epoch) {
-                eprintln!("[kepr-daemon] vault: cannot record the image epoch: {e}");
-            }
+            v.raise(&epoch_key(&img.header.image_id), img.header.epoch)
+                .map_err(|e| format!("cannot record the image epoch: {e}"))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn image_present(&self) -> Result<bool, String> {
+        match self.path.symlink_metadata() {
+            Ok(m) if m.is_file() => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            _ => Err("cannot inspect vault image".into()),
         }
     }
 
@@ -138,7 +146,7 @@ impl ImageBackend {
         let mut st = self.lock();
         let kek = self.key(&mut st)?;
         if st.is_none() {
-            if !self.path.exists() {
+            if !self.image_present()? {
                 return Ok(None);
             }
             *st = Some(self.open(&kek)?);
@@ -169,7 +177,7 @@ impl ImageBackend {
         let mut st = self.lock();
         let kek = self.key(&mut st)?;
         if st.is_none() {
-            *st = Some(if self.path.exists() {
+            *st = Some(if self.image_present()? {
                 self.open(&kek)?
             } else {
                 Open {
@@ -183,13 +191,14 @@ impl ImageBackend {
         let keys = open.img.keys(&kek);
         let r = self
             .anchor_first(&mut open.img, &keys)
-            .and_then(|()| f(&mut open.img, &keys));
-        match &r {
-            Ok(_) => {
-                self.record_epoch(&open.img);
+            .and_then(|()| f(&mut open.img, &keys))
+            .and_then(|value| {
                 self.count_commit(&open.img.header);
-            }
-            Err(_) => *st = None,
+                self.record_epoch(&open.img)?;
+                Ok(value)
+            });
+        if r.is_err() {
+            *st = None;
         }
         r
     }
@@ -220,11 +229,13 @@ impl ImageBackend {
     }
 
     pub fn exists(&self, uid: u32, name: &str) -> bool {
+        self.exists_checked(uid, name).unwrap_or(false)
+    }
+
+    pub fn exists_checked(&self, uid: u32, name: &str) -> Result<bool, String> {
         let key = store::to_cred_name(uid, name);
         self.with_index(|_, _, ix| Ok(ix.entries.get(&key).is_some_and(|e| e.has_value)))
-            .ok()
-            .flatten()
-            .unwrap_or(false)
+            .map(Option::unwrap_or_default)
     }
 
     /// (size as the per-file store would report it, last write time).
@@ -527,6 +538,7 @@ mod tests {
         b.encrypt(UID, "K", b"v").unwrap();
         let locked = ImageBackend::new(b.path().to_path_buf(), locked, None);
         assert!(locked.decrypt(UID, "K").unwrap_err().contains("locked"));
+        assert!(locked.exists_checked(UID, "K").is_err());
         assert!(locked
             .encrypt(UID, "K", b"x")
             .unwrap_err()
@@ -535,6 +547,15 @@ mod tests {
             .read_meta(&meta_path(d.path(), UID, "K"))
             .unwrap()
             .is_err());
+    }
+
+    #[test]
+    fn a_broken_image_path_is_not_a_missing_login() {
+        let (b, d) = fresh();
+        assert_eq!(b.exists_checked(UID, "K"), Ok(false));
+        std::os::unix::fs::symlink(d.path().join("missing"), b.path()).unwrap();
+        assert!(b.exists_checked(UID, "K").is_err());
+        assert!(b.encrypt(UID, "K", b"v").is_err());
     }
 
     #[test]
@@ -563,6 +584,30 @@ mod tests {
         b.encrypt(UID, "FIRST", b"v").unwrap();
         assert_eq!(std::fs::metadata(b.path()).unwrap().len(), 1 << 20);
         assert_eq!(b.decrypt(UID, "FIRST").unwrap().as_str(), "v");
+    }
+
+    #[test]
+    fn unrecorded_epochs_cannot_be_acknowledged_or_served_from_cache() {
+        let (b, dir) = fresh();
+        b.encrypt(UID, "LOGIN", b"before").unwrap();
+        let state = dir.path().join("v.json");
+        let saved = dir.path().join("saved.json");
+        std::fs::rename(&state, &saved).unwrap();
+        std::fs::create_dir(&state).unwrap();
+        assert!(b.encrypt(UID, "LOGIN", b"after").is_err());
+        assert!(b.decrypt(UID, "LOGIN").is_err());
+        std::fs::remove_dir(&state).unwrap();
+        std::fs::rename(saved, &state).unwrap();
+        assert_eq!(b.decrypt(UID, "LOGIN").unwrap().as_str(), "after");
+        let epoch = b.with_read(|img, _| Ok(img.header.epoch)).unwrap().unwrap();
+        let name = b
+            .with_read(|img, _| Ok(epoch_key(&img.header.image_id)))
+            .unwrap()
+            .unwrap();
+        assert!(VersionState::load(state)
+            .unwrap()
+            .verify(&name, epoch - 1)
+            .is_err());
     }
 
     #[test]

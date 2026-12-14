@@ -44,8 +44,7 @@
 // v1 swap-in is rejected as a downgrade attack.
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 use zeroize::Zeroizing;
@@ -78,7 +77,7 @@ const COUNTER_LEN: usize = 8; // u64 LE inside the v2 plaintext
 ///
 ///   kepr_v2 — current. Plaintext begins with an 8-byte little-endian
 ///             u64 counter that the daemon stamps from
-///             `VersionState::next`. On decrypt the counter is checked
+///             `VersionState::with_next`. On decrypt the counter is checked
 ///             against the persisted high-water mark; a strictly lower
 ///             value means the on-disk file was rolled back and the
 ///             read is refused.
@@ -201,13 +200,8 @@ impl Backend for InProcBackend {
         let aad = Self::aad(uid, name);
         let cred_path = self.cred_path(uid, name);
 
-        // Transactional counter advance: with_next holds the
-        // VersionState mutex through the file write so a failed
-        // write_atomic does not advance the recorded high-water mark
-        // (which would brick the existing on-disk file at the older
-        // counter), and so concurrent encrypts can't lose a
-        // persistence ordering and let state regress on disk. Codex
-        // flagged both failure modes on the prior shape.
+        crate::atomic_file::create_state_dir(&self.store_dir)?;
+        // The reservation can only be undone before the ciphertext rename.
         self.versions
             .with_next(&cred_name, |counter| {
                 let mut nonce_bytes = [0u8; NONCE_LEN];
@@ -231,7 +225,7 @@ impl Backend for InProcBackend {
                 out.extend_from_slice(&nonce_bytes);
                 out.extend_from_slice(&ciphertext);
 
-                write_atomic(&cred_path, &out)
+                crate::atomic_file::write_tracked(&cred_path, &out, 0o600)
             })
             .map(|_| ())
     }
@@ -328,21 +322,8 @@ impl Backend for InProcBackend {
         let cred_name = store::to_cred_name(uid, name);
         self.versions.tombstone(&cred_name)?;
         fs::remove_file(&cred_path).map_err(|e| format!("cannot delete credential: {e}"))?;
-        Ok(())
+        crate::atomic_file::sync_dir(&self.store_dir)
     }
-}
-
-/// Durable write of a credential file (see atomic_file.rs), creating the
-/// store directory on first use.
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let parent = path.parent().ok_or("invalid credential path")?;
-    if !parent.exists() {
-        fs::create_dir_all(parent).map_err(|e| format!("cannot create credstore: {e}"))?;
-        fs::set_permissions(parent, fs::Permissions::from_mode(0o755))
-            .map_err(|e| format!("cannot chmod credstore: {e}"))?;
-    }
-    crate::atomic_file::write(path, bytes, 0o600)
-        .map_err(|e| format!("cannot install credential: {e}"))
 }
 
 #[cfg(test)]
@@ -584,6 +565,45 @@ mod tests {
         assert!(err.contains("truncated"), "got: {err}");
     }
 
+    fn reopen(dir: &TempDir) -> InProcBackend {
+        let state = VersionState::load(dir.path().join("cred-versions.json")).unwrap();
+        InProcBackend::with_store_dir(&[0xAB; 32], dir.path().to_owned(), Arc::new(state))
+    }
+
+    #[test]
+    fn published_ciphertext_survives_a_failed_directory_sync_and_restart() {
+        let (b, dir) = fresh_backend();
+        let path = b.cred_path(TEST_UID, "RESTART");
+        b.encrypt(TEST_UID, "RESTART", b"old").unwrap();
+        let previous = fs::read(&path).unwrap();
+        crate::atomic_file::tests::fail_directory_sync(&path);
+        assert!(b.encrypt(TEST_UID, "RESTART", b"new").is_err());
+        assert_eq!(b.decrypt(TEST_UID, "RESTART").unwrap().as_str(), "new");
+        drop(b);
+        let b = reopen(&dir);
+        assert_eq!(b.decrypt(TEST_UID, "RESTART").unwrap().as_str(), "new");
+        fs::write(path, previous).unwrap();
+        assert!(b.decrypt(TEST_UID, "RESTART").is_err());
+    }
+
+    #[test]
+    fn failed_ciphertext_rename_leaves_the_old_value_readable_after_restart() {
+        let (b, dir) = fresh_backend();
+        let path = b.cred_path(TEST_UID, "RESTART");
+        b.encrypt(TEST_UID, "RESTART", b"old").unwrap();
+        let saved = dir.path().join("saved");
+        fs::rename(&path, &saved).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(b.encrypt(TEST_UID, "RESTART", b"new").is_err());
+        fs::remove_dir(&path).unwrap();
+        fs::rename(saved, path).unwrap();
+        drop(b);
+        assert_eq!(
+            reopen(&dir).decrypt(TEST_UID, "RESTART").unwrap().as_str(),
+            "old"
+        );
+    }
+
     #[test]
     fn delete_blocks_replay_of_pre_delete_snapshot() {
         // Codex re-review P1: deletion must keep a tombstone that
@@ -592,11 +612,13 @@ mod tests {
         // capture back — the decrypt must fail with rollback even
         // though the file's counter equals what was the high-water
         // mark immediately before the delete.
-        let (b, _dir) = fresh_backend();
+        let (b, dir) = fresh_backend();
         b.encrypt(TEST_UID, "TOMBSTONE", b"original").unwrap();
         let captured = fs::read(b.cred_path(TEST_UID, "TOMBSTONE")).unwrap();
 
         b.delete(TEST_UID, "TOMBSTONE").unwrap();
+        drop(b);
+        let b = reopen(&dir);
         // Plant the captured ciphertext back as if from a snapshot.
         fs::write(b.cred_path(TEST_UID, "TOMBSTONE"), &captured).unwrap();
 

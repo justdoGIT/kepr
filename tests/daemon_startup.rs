@@ -18,16 +18,28 @@ impl Drop for Daemon {
 #[test]
 fn explicit_user_mode_overrides_inherited_system_mode() {
     let home = tempfile::tempdir().unwrap();
-    let runtime = home.path().join("run");
-    std::fs::create_dir(&runtime).unwrap();
+    std::fs::create_dir(home.path().join("run")).unwrap();
+    // Bootstrap the key before populating the store. A missing key with a
+    // nonempty store must still fail closed.
+    assert_user_startup(home.path());
+    let store = home.path().join(".local/share/kepr/credentials");
+    // SAFETY: geteuid has no preconditions.
+    let unknown = store.join(format!("kepr-{}-interrupted", unsafe { libc::geteuid() }));
+    std::fs::write(&unknown, b"unidentified\x00contents").unwrap();
+    assert_user_startup(home.path());
+    assert_eq!(std::fs::read(unknown).unwrap(), b"unidentified\x00contents");
+}
+
+fn assert_user_startup(home: &std::path::Path) {
+    let runtime = home.join("run");
     let socket = runtime.join("kepr/kepr.sock");
-    let log_path = home.path().join("daemon.log");
+    let log_path = home.join("daemon.log");
     let log = std::fs::File::create(&log_path).unwrap();
     let mut daemon = Daemon(
         Command::new(env!("CARGO_BIN_EXE_kepr-daemon"))
             .arg("--user")
             .env_clear()
-            .env("HOME", home.path())
+            .env("HOME", home)
             .env("XDG_RUNTIME_DIR", &runtime)
             .env("KEPR_SYSTEM_MODE", "1")
             .stdin(Stdio::null())
@@ -66,8 +78,7 @@ fn explicit_user_mode_overrides_inherited_system_mode() {
         std::fs::metadata(&socket).unwrap().permissions().mode() & 0o777,
         0o600
     );
-    assert!(home.path().join(".local/state/kepr/master.key").is_file());
-    assert!(home.path().join(".local/share/kepr").is_dir());
+    assert!(home.join(".local/state/kepr/master.key").is_file());
 }
 
 #[test]
@@ -96,7 +107,7 @@ fn daemon_reconciles_unfinished_decision_on_startup() {
     });
     std::fs::write(
         records_dir.join("records.jsonl"),
-        format!("{}\n", serde_json::to_string(&decision).unwrap()),
+        format!("{decision}\n{{\"session\":\"interrupted"),
     )
     .unwrap();
 
@@ -141,4 +152,18 @@ fn daemon_reconciles_unfinished_decision_on_startup() {
     assert_eq!(records[1]["kind"], "result");
     assert_eq!(records[1]["record"]["intent_id"], "intent-before-restart");
     assert_eq!(records[1]["record"]["outcome"], "unknown");
+    let evidence = std::fs::read_dir(&records_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .contains(".torn-")
+        })
+        .expect("interrupted record preserved");
+    assert_eq!(
+        std::fs::read(evidence).unwrap(),
+        b"{\"session\":\"interrupted"
+    );
 }

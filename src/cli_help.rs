@@ -25,6 +25,18 @@ pub fn help_request(args: &[String]) -> Option<HelpRequest> {
     }
 }
 
+pub fn area_help_text(command: &str) -> Option<&'static str> {
+    Some(match command {
+        "share" => crate::cli_share::USAGE,
+        "sync" => crate::cli_syncx::SYNC_USAGE,
+        "secret-service" => crate::cli_desktop::ss_cmd::USAGE,
+        "audit" => "usage: kepr audit verify [--anchor FILE]
+       kepr audit anchor --to jsonl:PATH|syslog:udp://HOST[:PORT]|s3:BUCKET[/PREFIX] [--once] [--interval SECS] [--state FILE]
+       kepr audit forward --to jsonl:PATH|syslog:udp://HOST[:PORT]|otlp:URL [--once] [--interval SECS] [--state FILE]",
+        _ => return None,
+    })
+}
+
 fn command_help_text(command: &str) -> Option<&'static str> {
     Some(match command {
 "set" => concat!(
@@ -113,12 +125,7 @@ fn command_help_text(command: &str) -> Option<&'static str> {
     "EXAMPLES:\n",
     "  kepr rotate STRIPE_KEY hook ./bin/refresh-stripe.sh\n",
 ),
-"audit-verify" => concat!(
-    "USAGE:\n  kepr audit-verify\n\n",
-    "Verify the append-only audit hash chain.\n\n",
-    "EXAMPLES:\n",
-    "  kepr audit-verify                    # verify chain integrity\n",
-),
+"audit-verify" => "USAGE:\n  kepr audit verify\n\nVerify the append-only audit hash chain.",
 "sync-push" => concat!(
     "USAGE:\n  kepr sync-push KEY url SCHEME:PATH\n\n",
     "Push KEY to a supported remote secret store.\n\n",
@@ -180,7 +187,7 @@ fn command_help_text(command: &str) -> Option<&'static str> {
 ),
         "daemon" => "USAGE:\n  kepr-daemon\n\nRoot systemd service that owns all encrypt/decrypt/delete operations and audit logging. Starts automatically on boot; rarely invoked directly.",
         "kepr-gate" => "USAGE:\n  kepr-gate [--serve]\n\nLocal proxy for agent sessions. Started by `kepr agent run` (user mode) or `kepr-gate.service` (system mode). Swaps session placeholders for real keys on the way to provider hosts. `--serve` runs as the system daemon's gate endpoint.",
-        "kepr-relay" => "USAGE:\n  kepr-relay [--listen ADDR] [--max-ttl SECS] [--rate PER_MINUTE]\n\nOptional relay for one-time share links (`kepr share key send`). Defaults: 127.0.0.1:8737, 7-day TTL, 60 requests/min per address. Put behind a TLS reverse proxy for remote access.",
+        "kepr-relay" => "USAGE:\n  kepr-relay [--listen ADDR] [--max-ttl SECS] [--rate PER_MINUTE]\n\nOptional relay for one-time share links (`kepr share send KEY --once`). Defaults: 127.0.0.1:8737, 7-day TTL, 60 requests/min per address. Put behind a TLS reverse proxy for remote access.",
         "docker-credential-kepr" => "USAGE:\n  docker-credential-kepr [get|store|erase|list]\n\nDocker credential-helper protocol wrapper over the kepr socket. Point `docker login` at this binary instead of storing tokens in ~/.docker/config.json.",
         "git-credential-kepr" => "USAGE:\n  git-credential-kepr [get|store|erase]\n\nGit credential-helper wrapper over the kepr socket. Use as the `credential.helper` so git never stores passwords in plain text.",
         _ => return None,
@@ -191,6 +198,10 @@ pub fn print_help_for(topic: Option<&str>) -> Result<(), String> {
     match topic {
         None => print_help(),
         Some(command) => {
+            if let Some(usage) = area_help_text(command) {
+                println!("{usage}");
+                return Ok(());
+            }
             let text = command_help_text(command)
                 .ok_or_else(|| format!("unknown command for help: {command}"))?;
             println!(
@@ -221,7 +232,6 @@ COMMANDS:
   doctor                               diagnose common setup issues
   env [env CSV|manifest PATH]          emit `export VAR='value'` lines for eval
   rotate KEY hook PATH [gen-kind KIND] atomic rotation
-  audit-verify                         verify the hash-chained audit log
   sync-push KEY url SCHEME:PATH        push KEY's value to a remote
   sync-pull KEY url SCHEME:PATH        pull KEY's value from a remote
   fido2-register LABEL CRED_ID COSE_KEY register a FIDO2 key

@@ -239,7 +239,7 @@ pub fn open(
     let contact = pinned(&from.text()).ok_or_else(|| {
         format!(
             "from a key you haven't pinned ({}): check it with the sender, then \
-             kepr share contact add NAME KEY",
+             kepr share contact-add NAME KEY",
             crate::daemon_sharing::contacts::fingerprint(&from.text())
         )
     })?;

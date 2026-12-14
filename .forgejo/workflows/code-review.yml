@@ -10,11 +10,15 @@ jobs:
     runs-on: ci-standard
     steps:
       - name: Run trusted PR reviewer
-        uses: https://forgejo.kepr.dev/justdoGIT/ci-templates@9a8d9cd017be65a6797f8c167f8c3de6693530f4
+        uses: https://forgejo.kepr.dev/justdoGIT/ci-templates@a9e789a4931131ea249e6e9e5680749484d9b70b
         env:
-          FORGEJO_TOKEN: ${{ secrets.CI_API_TOKEN || secrets.GITHUB_TOKEN }}
+          # The runner replaces FORGEJO_TOKEN and GITHUB_TOKEN with its job token.
+          PR_REVIEW_TOKEN: ${{ secrets.PR_REVIEW_TOKEN || secrets.CI_API_TOKEN || github.token }}
+          PR_COMMENT_TOKEN: ${{ secrets.PR_COMMENT_TOKEN || secrets.CI_API_TOKEN || github.token }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           REPO: ${{ github.repository }}
           FORGEJO_URL: ${{ github.server_url }}
           BASE_REF: ${{ github.event.pull_request.base.ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}

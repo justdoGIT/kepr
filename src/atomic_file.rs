@@ -14,7 +14,7 @@
 
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 
 fn tmp_name(path: &Path) -> Result<std::path::PathBuf, String> {
@@ -34,17 +34,64 @@ pub fn sync_dir(dir: &Path) -> Result<(), String> {
         .map_err(|e| format!("{}: fsync: {e}", dir.display()))
 }
 
+/// Create private state directories and persist each new directory entry.
+pub fn create_state_dir(path: &Path) -> Result<(), String> {
+    if path.is_dir() {
+        return Ok(());
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    create_state_dir(parent)?;
+    match fs::DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => sync_dir(parent),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && path.is_dir() => {
+            sync_dir(parent)
+        }
+        Err(e) => Err(format!("{}: create directory: {e}", path.display())),
+    }
+}
+
+/// A failed directory sync can leave the replacement visible. Callers
+/// maintaining a rollback floor must distinguish it from an unpublished file.
+#[derive(Debug)]
+pub enum WriteError {
+    BeforeRename(String),
+    AfterRename(String),
+}
+
+impl From<String> for WriteError {
+    fn from(error: String) -> Self {
+        Self::BeforeRename(error)
+    }
+}
+
+impl From<WriteError> for String {
+    fn from(error: WriteError) -> Self {
+        match error {
+            WriteError::BeforeRename(e) | WriteError::AfterRename(e) => e,
+        }
+    }
+}
+
 /// Durably replace `path` with `bytes`, created at `mode`.
 pub fn write(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
-    let dir = path.parent().ok_or("invalid path (no parent)")?;
+    write_tracked(path, bytes, mode).map_err(String::from)
+}
+
+pub fn write_tracked(path: &Path, bytes: &[u8], mode: u32) -> Result<(), WriteError> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| "invalid path (no parent)".to_string())?;
     let tmp = tmp_name(path)?;
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(&tmp)
+        .map_err(|e| format!("{}: {e}", tmp.display()))?;
     let result = (|| {
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(mode)
-            .open(&tmp)
-            .map_err(|e| format!("{}: {e}", tmp.display()))?;
         f.write_all(bytes)
             .and_then(|_| f.sync_all())
             .map_err(|e| format!("{}: {e}", tmp.display()))?;
@@ -55,13 +102,42 @@ pub fn write(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
         let _ = fs::remove_file(&tmp);
     }
     result?;
-    sync_dir(dir)
+    #[cfg(test)]
+    if tests::take_sync_failure(path) {
+        return Err(WriteError::AfterRename("directory sync failed".into()));
+    }
+    sync_dir(dir).map_err(WriteError::AfterRename)
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    thread_local! {
+        static FAIL_SYNC: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
+    }
+
+    pub(crate) fn fail_directory_sync(path: &Path) {
+        FAIL_SYNC.set(Some(path.to_owned()));
+    }
+
+    pub(super) fn take_sync_failure(path: &Path) -> bool {
+        FAIL_SYNC.with_borrow_mut(|p| p.take_if(|v| v == path).is_some())
+    }
+
+    #[test]
+    fn post_rename_failure_leaves_the_replacement_visible() {
+        let d = tempfile::tempdir().unwrap();
+        let target = d.path().join("state");
+        write(&target, b"old", 0o600).unwrap();
+        fail_directory_sync(&target);
+        assert!(matches!(
+            write_tracked(&target, b"new", 0o600),
+            Err(WriteError::AfterRename(_))
+        ));
+        assert_eq!(fs::read(target).unwrap(), b"new");
+    }
 
     #[test]
     fn replaces_with_mode_and_leaves_no_temp_files() {
@@ -84,7 +160,10 @@ mod tests {
         let target = d.path().join("dir");
         fs::create_dir(&target).unwrap();
         fs::write(target.join("x"), b"x").unwrap();
-        assert!(write(&target, b"data", 0o600).is_err());
+        assert!(matches!(
+            write_tracked(&target, b"data", 0o600),
+            Err(WriteError::BeforeRename(_))
+        ));
         assert_eq!(fs::read_dir(d.path()).unwrap().count(), 1);
     }
 }

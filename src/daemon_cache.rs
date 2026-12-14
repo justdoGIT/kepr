@@ -24,12 +24,12 @@ pub fn list_for_uid(uid: u32) -> Vec<(String, PathBuf)> {
     if let Some(v) = cache().read().unwrap().get(&uid) {
         return v.clone();
     }
-    // Miss — scan and populate. Double-check under the write lock in case
-    // another thread populated between our read drop and write acquire.
-    let fresh = store::list_for_uid(uid);
+    // Serialize the miss with invalidation so a scan started before a
+    // mutation cannot repopulate the cache after that mutation invalidates it.
     let mut w = cache().write().unwrap();
-    w.entry(uid).or_insert_with(|| fresh.clone());
-    fresh
+    w.entry(uid)
+        .or_insert_with(|| store::list_for_uid(uid))
+        .clone()
 }
 
 pub fn invalidate(uid: u32) {

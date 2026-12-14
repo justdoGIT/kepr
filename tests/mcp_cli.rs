@@ -30,8 +30,14 @@ fn scoped_mcp_session_keeps_stdout_json_rpc_only() {
         .unwrap()
         .write_all(
             concat!(
+                "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+                "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"tools/list\"}\n",
                 "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}\n",
                 "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n",
+                "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"list_secrets\"}}\n",
+                "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+                "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"initialize\"}\n",
+                "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/list\"}\n",
             )
             .as_bytes(),
         )
@@ -47,15 +53,19 @@ fn scoped_mcp_session_keeps_stdout_json_rpc_only() {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(replies.len(), 2, "unexpected MCP stdout: {replies:?}");
-    assert_eq!(replies[0]["jsonrpc"], "2.0");
-    assert_eq!(replies[0]["id"], 1);
+    assert_eq!(replies.len(), 6, "unexpected MCP stdout: {replies:?}");
+    for (id, reply) in replies.iter().enumerate() {
+        assert_eq!(reply["jsonrpc"], "2.0");
+        assert_eq!(reply["id"], id);
+    }
+    assert_eq!(replies[0]["error"]["code"], -32002);
+    assert_eq!(replies[1]["result"]["protocolVersion"], "2025-06-18");
     assert_eq!(
-        replies[0]["result"]["capabilities"]["tools"],
+        replies[1]["result"]["capabilities"]["tools"],
         serde_json::json!({})
     );
-    assert_eq!(
-        replies[1],
-        serde_json::json!({"jsonrpc": "2.0", "id": 2, "result": {}})
-    );
+    assert_eq!(replies[2]["result"], serde_json::json!({}));
+    assert_eq!(replies[3]["error"]["code"], -32002);
+    assert_eq!(replies[4]["error"]["code"], -32600);
+    assert_eq!(replies[5]["result"]["tools"][0]["name"], "list_secrets");
 }

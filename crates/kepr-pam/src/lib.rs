@@ -10,10 +10,11 @@
 //! `auth` only remembers the password the authentication stack collected
 //! (`PAM_AUTHTOK`), in memory, until the session opens. `session` then runs
 //! `kepr pam-unlock` as the user, detached, and gives it the password on
-//! stdin. The module never fails or delays a login: every path returns
-//! `PAM_IGNORE`. It does nothing for root, for a user it cannot look up, or
-//! when the `kepr` binary is not root-owned and closed to group / other
-//! writes. It helps only when the store passphrase is the login password.
+//! stdin. Every hook returns `PAM_IGNORE`. Kepr leaves root and unknown
+//! users alone and launches only through paths controlled by root. The
+//! module allows up to 10 seconds for the initial helper's stdin, reply,
+//! and exit after launch. Login unlock requires the store passphrase to
+//! match the login password.
 //!
 //! Options: `kepr=/abs/path` (default `/usr/bin/kepr`, then
 //! `/usr/local/bin/kepr`), `debug` (syslog the steps, never the password).
@@ -22,5 +23,4 @@ pub mod logic;
 
 #[cfg(not(test))]
 mod ffi;
-#[cfg(not(test))]
 mod spawn;

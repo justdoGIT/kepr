@@ -13,7 +13,10 @@
 //   journalctl -t kepr-daemon KEPR_UID=1000
 //   journalctl -t kepr-daemon KEPR_OP=get
 
+use std::fs::File;
+use std::io;
 use std::os::unix::net::UnixDatagram;
+use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 use crate::audit_chain::AuditChain;
@@ -43,6 +46,21 @@ pub fn install_chain(chain: Arc<AuditChain>) -> Result<(), String> {
     AUDIT_CHAIN
         .set(chain)
         .map_err(|_| "audit chain already installed".to_string())
+}
+
+/// A reader sees the last synced record even if another thread appends
+/// while the reader scans the log.
+pub fn snapshot(path: &Path) -> io::Result<(File, u64)> {
+    let file = crate::audit_chain_recovery::snapshot(path)?;
+    let len = match AUDIT_CHAIN.get() {
+        Some(chain) => chain.snapshot_len(path, &file)?,
+        None => None,
+    };
+    let len = match len {
+        Some(len) => len,
+        None => file.metadata()?.len(),
+    };
+    Ok((file, len))
 }
 
 fn journal_sock() -> Option<&'static UnixDatagram> {
