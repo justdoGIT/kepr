@@ -1,0 +1,63 @@
+# Protected repositories reject provider routes that are not declared in the
+# local model registry. This keeps routing provider-agnostic without allowing
+# an agent to invent an unreviewed endpoint.
+strict: true
+provider_mode: configured
+allowed_providers:
+  - anthropic
+  - claude-waddhwaa
+  - claude-zeta
+  - openai
+  - openai-codex
+  - codex-waddhwaa
+  - litellm
+  - google
+  - google-antigravity
+  - google-vertex
+  - deepseek
+  - groq
+  - mistral
+  - xai
+  - nvidia
+  - ollama
+  - local-decider
+  # Common third-party providers remain available if the registry cannot be
+  # read during startup; configured providers are loaded dynamically.
+  - selora
+  - fireworks
+  - moonshot
+  - venice
+  - agentrouter
+  - openrouter
+  - cursor-agent
+  - cerebras
+  - sambanova
+  - huggingface
+  - cline-pass
+  - ollama-cloud
+  - cloudflare-ai-gateway
+  - minimax
+  - cohere
+  - vercel-ai-gateway
+  - novita
+  - nanogpt
+  - commandcode
+  - baseten
+  - zai
+  - bluesminds
+  - zenmux
+  - aimagicx
+  - qronos
+  - qronos-openai
+  - omniroute
+  - hcnsec
+  - vyceai
+  - pixrouter
+  - dlab
+  - dlab2
+  - miarouter
+  - relay
+  - relay-anthropic
+  - relay-gemini
+  - tryingopen
+# No restricted repositories - all repositories are public

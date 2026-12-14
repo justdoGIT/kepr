@@ -30,6 +30,8 @@ permissions:
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+  # .cargo/config.toml wraps rustc with sccache; hosted runners do not install it.
+  RUSTC_WRAPPER: ""
 
 concurrency:
   group: security-${{ github.ref }}

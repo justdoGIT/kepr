@@ -43,7 +43,7 @@ impl ImageBackend {
         }
         let mut st = self.lock();
         let kek = self.key(&mut st)?;
-        if !self.path().exists() {
+        if !self.image_present()? {
             return Err("there is no vault image (kepr vault init)".into());
         }
         // A fresh open: what is on disk is what gets copied.
@@ -77,11 +77,10 @@ impl ImageBackend {
                 copy_path.display()
             )
         })?;
-        if let Ok(d) = std::fs::File::open(self.path().parent().unwrap_or(Path::new("/"))) {
-            let _ = d.sync_all();
-        }
-        // The next call opens the new file.
-        *st = None;
+        // The cache was cleared before copying. A failed sync can leave the
+        // replacement visible without guaranteeing it survives a restart.
+        crate::atomic_file::sync_dir(self.path().parent().unwrap_or(Path::new("/")))
+            .map_err(|e| format!("resized image installed but directory sync failed: {e}"))?;
         Ok(Resized {
             old_mib,
             new_mib,

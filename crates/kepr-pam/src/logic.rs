@@ -2,14 +2,14 @@
 //! test on their own.
 
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 pub const DEFAULT_KEPR: &[&str] = &["/usr/bin/kepr", "/usr/local/bin/kepr"];
 
 // Flags (Linux-PAM's values).
 pub const PAM_SILENT: i32 = 0x8000;
 const PAM_ESTABLISH_CRED: i32 = 0x2;
-const PAM_DELETE_CRED: i32 = 0x4;
+pub const PAM_DELETE_CRED: i32 = 0x4;
 const PAM_REINITIALIZE_CRED: i32 = 0x8;
 const PAM_REFRESH_CRED: i32 = 0x10;
 const PAM_PRELIM_CHECK: i32 = 0x4000;
@@ -20,6 +20,9 @@ const PAM_UPDATE_AUTHTOK: i32 = 0x2000;
 pub const REPLY_DONE: u32 = 0;
 pub const REPLY_OFF: u32 = 10;
 pub const REPLY_NOT_RUNNING: u32 = 11;
+
+/// The CLI accepts up to 1024 bytes per PAM token.
+pub const MAX_PASSWORD: usize = 1024;
 
 /// Where, besides the session, the password is handed over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,15 +74,62 @@ pub fn parse_opts(args: &[String]) -> Opts {
     o
 }
 
-/// May this file be run with a user's password on its stdin? A regular
-/// file owned by root that neither group nor others can write.
-pub fn trusted_binary(path: &Path) -> bool {
-    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.uid() == 0 && m.mode() & 0o022 == 0)
+/// Check every component before following a symlink. A root-owned sticky
+/// directory may contain a root-owned subdirectory (for example, under /tmp),
+/// but writable parents can admit hard links to existing files.
+fn trusted_path(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let mut pending = path.to_path_buf();
+    // Linux limits resolution to 40 symlinks.
+    'resolve: for _ in 0..=40 {
+        let mut checked = PathBuf::new();
+        let mut writable_parent = false;
+        let mut components = pending.components().peekable();
+        while let Some(component) = components.next() {
+            let last = components.peek().is_none();
+            if component == Component::ParentDir {
+                if last {
+                    return None;
+                }
+                if checked.pop() {
+                    writable_parent = checked.symlink_metadata().ok()?.mode() & 0o022 != 0;
+                }
+                continue;
+            }
+            checked.push(component.as_os_str());
+            let meta = checked.symlink_metadata().ok()?;
+            if meta.uid() != 0 || (writable_parent && !meta.is_dir()) {
+                return None;
+            }
+            if meta.file_type().is_symlink() {
+                let target = checked.read_link().ok()?;
+                checked.pop();
+                checked.push(target);
+                checked.extend(components.map(|part| part.as_os_str()));
+                pending = checked;
+                continue 'resolve;
+            }
+            let mode = meta.mode();
+            let trusted = if last {
+                meta.is_file() && mode & 0o022 == 0 && mode & 0o111 != 0
+            } else {
+                meta.is_dir() && (mode & 0o022 == 0 || mode & 0o1000 != 0)
+            };
+            if !trusted {
+                return None;
+            }
+            writable_parent = mode & 0o022 != 0;
+        }
+        return Some(checked);
+    }
+    None
 }
 
-/// The first candidate that is trusted.
-pub fn pick_kepr(candidates: &[PathBuf]) -> Option<&PathBuf> {
-    candidates.iter().find(|p| trusted_binary(p))
+/// Return the checked path itself so execution does not resolve the original alias again.
+pub fn pick_kepr(candidates: &[PathBuf]) -> Option<PathBuf> {
+    candidates.iter().find_map(|p| trusted_path(p))
 }
 
 /// The environment the helper gets: nothing inherited from the login.
@@ -113,8 +163,13 @@ pub struct Secret(Vec<u8>);
 
 impl Secret {
     pub fn new(bytes: &[u8]) -> Self {
-        let mut v = Vec::with_capacity(bytes.len() + 2);
+        Secret(bytes.to_vec())
+    }
+
+    fn single(bytes: &[u8]) -> Self {
+        let mut v = Vec::with_capacity(bytes.len() + 1);
         v.extend_from_slice(bytes);
+        v.push(0);
         Secret(v)
     }
 
@@ -153,45 +208,24 @@ impl Drop for Secret {
 /// they set during the same login.
 pub struct Stash {
     user: Vec<u8>,
-    password: Secret,
-    new: Option<Secret>,
-    sent: bool,
+    input: Option<Secret>,
 }
 
 impl Stash {
     pub fn new(user: &[u8], password: &[u8]) -> Self {
         Stash {
             user: user.to_vec(),
-            password: Secret::new(password),
-            new: None,
-            sent: false,
+            input: (!password.is_empty()).then(|| Secret::single(password)),
         }
     }
 
-    /// The helper's stdin for a session of `user`: the password (and the
-    /// new one), NUL-terminated. `None` when the session is for another
-    /// user than the one who authenticated (`sudo -u`, `su`): their
-    /// password is not handed to someone else's kepr. Also `None` after it
-    /// was already sent for this login.
-    pub fn input_for(&self, user: &[u8]) -> Option<Secret> {
-        if self.sent || self.user != user || self.password.as_bytes().is_empty() {
+    /// Move the prepared input out of the PAM handle, once per login.
+    /// A session for a different user leaves it untouched.
+    pub fn take_input_for(&mut self, user: &[u8]) -> Option<Secret> {
+        if self.user != user {
             return None;
         }
-        let mut v = Secret::new(self.password.as_bytes());
-        v.0.push(0);
-        if let Some(n) = &self.new {
-            v.0.extend_from_slice(n.as_bytes());
-            v.0.push(0);
-        }
-        Some(v)
-    }
-
-    pub fn mark_sent(&mut self) {
-        self.sent = true;
-    }
-
-    pub fn is_sent(&self) -> bool {
-        self.sent
+        self.input.take()
     }
 
     /// The password changed during this login (`old` → `new`), `code` is
@@ -203,21 +237,11 @@ impl Stash {
         if self.user != user {
             self.user = user.to_vec();
         }
-        match code {
-            Some(REPLY_DONE) => {
-                self.password = Secret::new(new);
-                self.new = None;
-            }
-            Some(REPLY_NOT_RUNNING) => {
-                self.password = Secret::new(old);
-                self.new = Some(Secret::new(new));
-            }
-            _ => {
-                self.password = Secret::new(old);
-                self.new = None;
-            }
-        }
-        self.sent = false;
+        self.input = Some(match code {
+            Some(REPLY_DONE) => Secret::single(new),
+            Some(REPLY_NOT_RUNNING) => Secret::pair(old, new),
+            _ => Secret::single(old),
+        });
     }
 }
 
@@ -263,21 +287,28 @@ mod tests {
     }
 
     #[test]
-    fn only_a_root_owned_closed_binary_is_trusted() {
+    fn only_a_root_owned_closed_executable_path_is_trusted() {
+        use std::os::unix::fs::{symlink, DirBuilderExt};
+
         let d = std::env::temp_dir().join(format!("kepr-pam-test-{}", std::process::id()));
-        std::fs::create_dir_all(&d).unwrap();
+        std::fs::DirBuilder::new().mode(0o700).create(&d).unwrap();
         let f = d.join("kepr");
         std::fs::write(&f, b"#!/bin/sh\n").unwrap();
-        let mine = std::fs::metadata(&f).unwrap().uid();
-        for mode in [0o755, 0o775, 0o757, 0o777] {
+        for mode in [0o644, 0o775, 0o757, 0o777] {
             std::fs::set_permissions(&f, std::fs::Permissions::from_mode(mode)).unwrap();
-            let want = mine == 0 && mode & 0o022 == 0;
-            assert_eq!(trusted_binary(&f), want, "{mode:o} owned by {mine}");
+            assert_eq!(pick_kepr(std::slice::from_ref(&f)), None, "{mode:o}");
         }
-        assert!(!trusted_binary(&d), "a directory");
-        assert!(!trusted_binary(&d.join("missing")));
-        assert_eq!(pick_kepr(&[d.join("missing")]), None);
-        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(pick_kepr(&[d.clone(), d.join("missing")]), None);
+        let system = PathBuf::from("/bin/true");
+        let alias = d.join("alias");
+        symlink(&system, &alias).unwrap();
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o775)).unwrap();
+        assert_eq!(pick_kepr(std::slice::from_ref(&alias)), None);
+        assert_eq!(
+            pick_kepr(&[alias, system.clone()]),
+            Some(system.canonicalize().unwrap())
+        );
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
@@ -312,26 +343,26 @@ mod tests {
     #[test]
     fn a_session_for_another_user_gets_no_password() {
         // alice authenticated; `sudo -u bob` opens a session for bob.
-        let st = Stash::new(b"alice", b"alice-pw");
-        assert!(st.input_for(b"bob").is_none());
-        assert!(st.input_for(b"root").is_none());
-        assert!(st.input_for(b"alic").is_none(), "a prefix is not the user");
-        let got = st.input_for(b"alice").unwrap();
+        let mut st = Stash::new(b"alice", b"alice-pw");
+        assert!(st.take_input_for(b"bob").is_none());
+        assert!(st.take_input_for(b"root").is_none());
+        assert!(
+            st.take_input_for(b"alic").is_none(),
+            "a prefix is not the user"
+        );
+        let got = st.take_input_for(b"alice").unwrap();
         assert_eq!(got.as_bytes(), b"alice-pw\0");
     }
 
     #[test]
     fn the_password_is_sent_once_per_login() {
         let mut st = Stash::new(b"a", b"pw");
-        assert!(st.input_for(b"a").is_some());
-        st.mark_sent();
-        assert!(st.is_sent());
-        assert!(st.input_for(b"a").is_none(), "setcred, then session");
+        assert_eq!(st.take_input_for(b"a").unwrap().as_bytes(), b"pw\0");
+        assert!(st.take_input_for(b"a").is_none(), "setcred, then session");
         // A new password during the login is a new thing to send.
         st.changed(b"a", Some(REPLY_NOT_RUNNING), (b"pw", b"pw2"));
-        assert!(!st.is_sent());
-        assert!(st.input_for(b"a").is_some());
-        assert!(Stash::new(b"a", b"").input_for(b"a").is_none());
+        assert_eq!(st.take_input_for(b"a").unwrap().as_bytes(), b"pw\0pw2\0");
+        assert!(Stash::new(b"a", b"").take_input_for(b"a").is_none());
     }
 
     #[test]
@@ -339,16 +370,20 @@ mod tests {
         // Done: the store already has the new one.
         let mut st = Stash::new(b"a", b"old");
         st.changed(b"a", Some(REPLY_DONE), (b"old", b"new"));
-        assert_eq!(st.input_for(b"a").unwrap().as_bytes(), b"new\0");
+        assert_eq!(st.take_input_for(b"a").unwrap().as_bytes(), b"new\0");
         // kepr not running yet: unlock with the old one, then move it.
         let mut st = Stash::new(b"a", b"old");
         st.changed(b"a", Some(REPLY_NOT_RUNNING), (b"old", b"new"));
-        assert_eq!(st.input_for(b"a").unwrap().as_bytes(), b"old\0new\0");
+        assert_eq!(st.take_input_for(b"a").unwrap().as_bytes(), b"old\0new\0");
         // Refused, off, or no answer: the store keeps the old one.
         for code in [Some(12), Some(REPLY_OFF), None] {
             let mut st = Stash::new(b"a", b"x");
             st.changed(b"a", code, (b"old", b"new"));
-            assert_eq!(st.input_for(b"a").unwrap().as_bytes(), b"old\0", "{code:?}");
+            assert_eq!(
+                st.take_input_for(b"a").unwrap().as_bytes(),
+                b"old\0",
+                "{code:?}"
+            );
         }
     }
 

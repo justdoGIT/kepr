@@ -1,6 +1,6 @@
 // cli_syncx/sync_now.rs — T6.10 multi-device sync, the CLI side.
 //
-//   kepr sync remote add URL | remote ls | remote rm URL
+//   kepr sync remote-add URL | sync remote-ls | sync remote-rm URL
 //   kepr sync now [--remote URL]
 //
 // Remotes are kept one per line in ~/.config/kepr/sync-remotes (0600).
@@ -21,8 +21,8 @@ use super::bundle::{fetch, print_row, send, upload};
 use super::transport;
 use crate::cli_ui;
 
-pub const REMOTE_USAGE: &str = "usage: kepr sync remote add URL | remote ls | remote rm URL \
-     (URL: dir:PATH, git:URL or s3:BUCKET[/PREFIX])";
+const REMOTE_USAGE: &str = "usage: kepr sync remote-add URL | sync remote-ls | sync remote-rm URL \
+     (URL: dir:PATH, git:URL, s3:BUCKET[/PREFIX], rsync:PATH or rsync:HOST:/PATH)";
 
 /// Human output only (JSON mode prints the response alone).
 fn note(f: fn(&str), m: &str) {
@@ -57,39 +57,38 @@ fn load_remotes() -> Result<Vec<String>, String> {
 fn save_remotes(list: &[String]) -> Result<(), String> {
     let path = remotes_path();
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        super::atomic_file::create_state_dir(dir)?;
     }
     let text: String = list.iter().map(|r| format!("{r}\n")).collect();
     super::atomic_file::write(&path, text.as_bytes(), 0o600)
 }
 
-pub fn cmd_remote(args: &[String]) -> Response {
+pub fn cmd_remote(action: Option<&str>, args: &[String]) -> Response {
     let r = (|| {
         let mut list = load_remotes()?;
-        let url = args.get(1).map(String::as_str);
-        match (args.first().map(String::as_str), url, args.len()) {
-            (Some("ls"), None, 1) => {
+        match (action, args) {
+            (Some("ls"), []) => {
                 if !cli_ui::json_mode() {
                     if list.is_empty() {
-                        cli_ui::info("No sync remotes (kepr sync remote add URL).");
+                        cli_ui::info("No sync remotes (kepr sync remote-add URL).");
                     }
                     list.iter().for_each(|r| println!("{r}"));
                 }
             }
-            (Some("add"), Some(url), 2) => {
+            (Some("add"), [url]) => {
                 transport::check(url)?;
-                if list.iter().any(|r| r == url) {
+                if list.contains(url) {
                     return Err(format!("{url} is already a remote"));
                 }
-                list.push(url.to_string());
+                list.push(url.clone());
                 save_remotes(&list)?;
                 note(cli_ui::ok, &format!("added sync remote {url}"));
             }
-            (Some("rm"), Some(url), 2) => {
+            (Some("rm"), [url]) => {
                 let before = list.len();
                 list.retain(|r| r != url);
                 if list.len() == before {
-                    return Err(format!("{url} is not a remote (kepr sync remote ls)"));
+                    return Err(format!("{url} is not a remote (kepr sync remote-ls)"));
                 }
                 save_remotes(&list)?;
                 note(cli_ui::ok, &format!("removed sync remote {url}"));
@@ -183,7 +182,7 @@ pub fn cmd_now(args: &[String]) -> Response {
     };
     let remotes = match remotes {
         Ok(r) if r.is_empty() => {
-            return Response::fail("no sync remotes: kepr sync remote add URL")
+            return Response::fail("no sync remotes: kepr sync remote-add URL")
         }
         Ok(r) => r,
         Err(e) => return Response::fail(e),
@@ -239,15 +238,18 @@ mod tests {
 
     #[test]
     fn bad_remote_commands_are_refused_before_anything_is_written() {
-        for bad in [
-            &["add"][..],
-            &["add", "ftp:x"],
-            &["rm"],
-            &["ls", "x"],
-            &["bogus"],
-            &[],
+        for (action, args) in [
+            (Some("add"), &[][..]),
+            (Some("add"), &["ftp:x"]),
+            (Some("rm"), &[]),
+            (Some("ls"), &["x"]),
+            (Some("bogus"), &[]),
+            (None, &[]),
         ] {
-            assert!(cmd_remote(&v(bad)).err_msg().is_some(), "{bad:?}");
+            assert!(
+                cmd_remote(action, &v(args)).err_msg().is_some(),
+                "{action:?} {args:?}"
+            );
         }
         assert!(cmd_now(&v(&["--remote", "nope:x"]))
             .err_msg()

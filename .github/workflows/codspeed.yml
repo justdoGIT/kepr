@@ -12,6 +12,10 @@ permissions:
   contents: read
   id-token: write # OIDC authentication with CodSpeed
 
+env:
+  # .cargo/config.toml wraps rustc with sccache; hosted runners do not install it.
+  RUSTC_WRAPPER: ""
+
 concurrency:
   group: codspeed-${{ github.ref }}
   cancel-in-progress: true

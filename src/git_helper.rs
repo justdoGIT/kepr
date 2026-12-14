@@ -14,6 +14,8 @@
 // token on the wire); `store` and `erase` do nothing.
 
 mod client;
+mod helper_client;
+mod helper_git;
 #[path = "git_migrate.rs"]
 mod migration;
 
@@ -21,17 +23,16 @@ use std::collections::HashMap;
 use std::io::{self, BufRead};
 use std::process::ExitCode;
 
+use helper_git::GitCred;
 use kepr_core::generate::ZeroString;
-use kepr_core::protocol::{Request, Response};
+use kepr_core::helper_names::observed;
+use kepr_core::protocol::MAX_MSG_BYTES;
+use kepr_core::protocol_store::StoreRequest;
 
-#[derive(serde::Serialize, serde::Deserialize, Debug)]
-pub struct GitCred {
-    pub host: String,
-    /// `https`, `http`, … (empty in credentials stored before it was kept).
-    #[serde(default)]
-    pub protocol: String,
-    pub username: String,
-    pub password: ZeroString,
+#[derive(Default)]
+struct Input {
+    fields: HashMap<String, String>,
+    password: Option<ZeroString>,
 }
 
 pub fn host_to_kepr_name(host: &str) -> String {
@@ -63,160 +64,159 @@ pub fn session_answer(env: Env, input: &HashMap<String, String>) -> Option<(Stri
     Some(("x-access-token".to_string(), ph))
 }
 
-pub fn parse_git_input<R: BufRead>(reader: R) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    for line in reader.lines().map_while(Result::ok) {
-        // A `password=` line is a secret: wipe the raw line after parsing.
-        let line = zeroize::Zeroizing::new(line);
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            break;
+fn parse_git_input(reader: impl BufRead) -> Result<Input, &'static str> {
+    let mut input = Input::default();
+    let mut reader = reader.take(MAX_MSG_BYTES as u64 + 1);
+    loop {
+        let mut line = zeroize::Zeroizing::new(String::new());
+        let n = reader.read_line(&mut line).map_err(|_| "invalid input")?;
+        if reader.limit() == 0 {
+            return Err("input too long");
         }
-        if let Some((k, v)) = trimmed.split_once('=') {
-            map.insert(k.trim().to_string(), v.trim().to_string());
+        let text = line.strip_suffix('\n').unwrap_or(&line);
+        let text = text.strip_suffix('\r').unwrap_or(text);
+        if n == 0 || text.is_empty() {
+            return Ok(input);
+        }
+        if text.contains(['\0', '\r']) {
+            return Err("invalid input");
+        }
+        let (key, value) = text.split_once('=').ok_or("invalid input")?;
+        match key {
+            "password" if input.password.is_none() => input.password = Some(value.into()),
+            "password" => return Err("duplicate password"),
+            "host" | "protocol" | "username" => {
+                let duplicate = input.fields.insert(key.into(), value.into()).is_some();
+                if duplicate {
+                    return Err("duplicate field");
+                }
+            }
+            _ => (), // Other Git attributes may repeat, including arrays.
         }
     }
-    map
 }
 
 fn process_env(k: &str) -> Option<String> {
     std::env::var(k).ok()
 }
 
-pub fn cmd_get() -> ExitCode {
-    let input = parse_git_input(io::stdin().lock());
+fn get_or_erase(input: Input, erase: bool) -> Result<(), &'static str> {
     if in_session(&process_env) {
-        if let Some((user, ph)) = session_answer(&process_env, &input) {
-            println!("username={user}");
-            println!("password={ph}");
-        }
-        return ExitCode::SUCCESS;
-    }
-    let host = match input.get("host") {
-        Some(h) if !h.is_empty() => h,
-        _ => return ExitCode::SUCCESS,
-    };
-    let kepr_name = host_to_kepr_name(host);
-    match client::send_request(&Request::Get {
-        name: kepr_name,
-        fido2_assertion: None,
-    }) {
-        Ok(Response::GetOk { value, .. }) => {
-            let protocol = input.get("protocol").map(String::as_str).unwrap_or("");
-            if let Ok(cred) = serde_json::from_str::<GitCred>(value.as_str()) {
-                // Verify stored destination independently of its credential name.
-                let same_host = cred.host.eq_ignore_ascii_case(host);
-                let same_proto = cred.protocol.is_empty() || cred.protocol == protocol;
-                if !same_host || !same_proto || (cred.protocol.is_empty() && protocol == "http") {
-                    return ExitCode::SUCCESS;
-                }
-                println!("username={}", cred.username);
-                println!("password={}", cred.password.as_str());
-            } else {
-                // Unstructured values have no verifiable destination.
-                return ExitCode::SUCCESS;
+        if !erase {
+            if let Some((user, ph)) = session_answer(&process_env, &input.fields) {
+                println!("username={user}\npassword={ph}");
             }
-            ExitCode::SUCCESS
         }
-        _ => ExitCode::SUCCESS,
+        return Ok(());
     }
+    let Some(host) = input.fields.get("host").filter(|h| !h.is_empty()) else {
+        return Ok(());
+    };
+    let protocol = input
+        .fields
+        .get("protocol")
+        .map(String::as_str)
+        .unwrap_or("");
+    let name = host_to_kepr_name(host);
+    let value = match helper_client::lookup(&name) {
+        Ok(Some(value)) => value,
+        Ok(None) => return Ok(()),
+        Err(e) if erase => return Err(e),
+        Err(_) => return Ok(()), // Git can try another helper on a miss.
+    };
+    let Ok(cred) = serde_json::from_str::<GitCred>(&value) else {
+        return if erase {
+            Err(helper_client::UNAVAILABLE)
+        } else {
+            Ok(())
+        };
+    };
+    if !cred.accepts(host, protocol)
+        || input
+            .fields
+            .get("username")
+            .is_some_and(|u| *u != cred.username)
+    {
+        return Ok(());
+    }
+    if erase {
+        if !protocol.is_empty()
+            && cred.protocol == protocol
+            && input
+                .password
+                .as_ref()
+                .is_none_or(|p| kepr_core::http_lite::ct_eq(p.as_bytes(), cred.password.as_bytes()))
+        {
+            helper_client::change(StoreRequest::HelperErase {
+                name,
+                expected: observed(&value),
+            })?;
+        }
+    } else {
+        println!(
+            "username={}\npassword={}",
+            cred.username,
+            cred.password.as_str()
+        );
+    }
+    Ok(())
 }
 
-/// The `Set` that `store` sends: none in a session (T12.06) or with
-/// nothing to store; a session placeholder is never stored.
-fn store_request(
-    env: Env,
-    mut input: HashMap<String, String>,
-) -> Result<Option<Request>, &'static str> {
+fn login(env: Env, mut input: Input) -> Result<Option<GitCred>, &'static str> {
     if in_session(env) {
         return Ok(None);
     }
-    // Move (not clone) the password out of the map, straight into a
-    // ZeroString, so no plain copy is left behind.
-    let password = match input.remove("password") {
-        Some(p) if !p.is_empty() => ZeroString::from_string(p),
-        _ => return Ok(None),
+    let Some(password) = input.password.filter(|p| !p.is_empty()) else {
+        return Ok(None);
     };
-    if password.as_str().starts_with("kepr-ph-") {
+    if password.starts_with("kepr-ph-") {
         return Err("refusing to store a kepr session placeholder");
     }
-    let host = match input.get("host") {
-        Some(h) if !h.is_empty() => h,
-        _ => return Ok(None),
+    let Some(host) = input.fields.remove("host").filter(|h| !h.is_empty()) else {
+        return Ok(None);
     };
-    let username = input
-        .get("username")
-        .cloned()
-        .unwrap_or_else(|| "git".to_string());
-    let cred = GitCred {
-        host: host.to_string(),
-        protocol: input.get("protocol").cloned().unwrap_or_default(),
-        username,
+    Ok(Some(GitCred {
+        host,
+        protocol: input.fields.remove("protocol").unwrap_or_default(),
+        username: input
+            .fields
+            .remove("username")
+            .unwrap_or_else(|| "git".into()),
         password,
-    };
-    let payload = serde_json::to_string(&cred)
-        .map(ZeroString::from_string)
-        .map_err(|_| "cannot encode the login")?;
-    Ok(Some(Request::Set {
-        name: host_to_kepr_name(host),
-        value: Some(payload),
-        generate: None,
-        ttl_secs: None,
-        requires_consent: None,
-        requires_fido2: None,
-        sealed: None,
-        bindings: None,
     }))
 }
 
-pub fn cmd_store() -> ExitCode {
-    let req = match store_request(&process_env, parse_git_input(io::stdin().lock())) {
-        Ok(Some(req)) => req,
-        Ok(None) => return ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("git-credential-kepr: {e}");
-            return ExitCode::FAILURE;
-        }
+fn store(input: Input) -> Result<(), &'static str> {
+    let Some(cred) = login(&process_env, input)? else {
+        return Ok(());
     };
-    match client::send_request(&req) {
-        Ok(Response::SetOk { .. }) => ExitCode::SUCCESS,
-        _ => ExitCode::FAILURE,
-    }
-}
-
-pub fn cmd_erase() -> ExitCode {
-    let input = parse_git_input(io::stdin().lock());
-    if in_session(&process_env) {
-        return ExitCode::SUCCESS;
-    }
-    let host = match input.get("host") {
-        Some(h) if !h.is_empty() => h,
-        _ => return ExitCode::SUCCESS,
-    };
-    let kepr_name = host_to_kepr_name(host);
-    let protocol = input.get("protocol").map(String::as_str).unwrap_or("");
-    if let Ok(Response::GetOk { value, .. }) = client::send_request(&Request::Get {
-        name: kepr_name.clone(),
-        fido2_assertion: None,
-    }) {
-        if migration::matches(&value, host, protocol) {
-            let _ = client::send_request(&Request::Delete { name: kepr_name });
-        }
-    }
-    ExitCode::SUCCESS
+    let (name, previous) = cred.destination()?;
+    let expected = previous.as_deref().map(observed);
+    let value = serde_json::to_string(&cred).map_err(|_| "cannot encode the login")?;
+    helper_client::change(StoreRequest::HelperSet {
+        name,
+        expected,
+        value: value.into(),
+    })
 }
 
 fn main() -> ExitCode {
-    let action = match std::env::args().nth(1) {
-        Some(a) => a,
-        None => return ExitCode::FAILURE,
+    let action = std::env::args().nth(1).unwrap_or_default();
+    if !matches!(action.as_str(), "get" | "erase" | "store" | "migrate") {
+        return ExitCode::FAILURE;
+    }
+    let result = match parse_git_input(io::stdin().lock()) {
+        Ok(input) if action == "migrate" => return migration::run(input.fields),
+        Ok(input) if action == "store" => store(input),
+        Ok(input) => get_or_erase(input, action == "erase"),
+        Err(e) => Err(e),
     };
-    match action.as_str() {
-        "get" => cmd_get(),
-        "store" => cmd_store(),
-        "erase" => cmd_erase(),
-        "migrate" => migration::run(parse_git_input(io::stdin().lock())),
-        _ => ExitCode::FAILURE,
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("git-credential-kepr: {e}");
+            ExitCode::FAILURE
+        }
     }
 }
 
@@ -248,7 +248,7 @@ mod tests {
     }
 
     fn input(s: &str) -> HashMap<String, String> {
-        parse_git_input(Cursor::new(s))
+        parse_git_input(Cursor::new(s)).unwrap().fields
     }
 
     #[test]
@@ -269,25 +269,29 @@ mod tests {
 
     #[test]
     fn store_does_nothing_in_a_session_and_refuses_placeholders_outside() {
-        let login = "protocol=https\nhost=github.com\nusername=me\npassword=hunter22\n\n";
-        assert!(matches!(
-            store_request(&session_env, input(login)),
-            Ok(None)
-        ));
-        assert!(matches!(
-            store_request(&no_session, input(login)),
-            Ok(Some(Request::Set { .. }))
-        ));
+        let text = "protocol=https\nhost=github.com\nusername=me\npassword=  value=  \r\n\r\n";
+        let parse = |s: &str| parse_git_input(Cursor::new(s)).unwrap();
+        assert!(login(&session_env, parse(text)).unwrap().is_none());
+        let stored = login(&no_session, parse(text)).unwrap().unwrap();
+        assert_eq!(stored.password.as_str(), "  value=  ");
         let ph = format!("protocol=https\nhost=github.com\npassword={PH}\n\n");
-        let err = store_request(&no_session, input(&ph)).unwrap_err();
-        assert!(!err.contains(PH), "{err}");
-        assert!(matches!(store_request(&session_env, input(&ph)), Ok(None)));
+        assert!(!login(&no_session, parse(&ph)).err().unwrap().contains(PH));
+        assert!(login(&session_env, parse(&ph)).unwrap().is_none());
     }
 
     #[test]
     fn test_parse_git_input() {
         let input = "protocol=https\nhost=github.com\nusername=alice\n\n";
-        let map = parse_git_input(Cursor::new(input));
+        let map = parse_git_input(Cursor::new(input)).unwrap().fields;
+        for invalid in [
+            "host=a\nusername=x\rpassword=y\n",
+            "host=a\nhost=b\n",
+            "host=a\npassword=p\nbroken\n",
+        ] {
+            assert!(parse_git_input(Cursor::new(invalid)).is_err());
+        }
+        let long = format!("host=a\npassword={}\n", "x".repeat(MAX_MSG_BYTES));
+        assert!(parse_git_input(Cursor::new(long)).is_err());
         assert_eq!(map.get("protocol").map(String::as_str), Some("https"));
         assert_eq!(map.get("host").map(String::as_str), Some("github.com"));
         assert_eq!(map.get("username").map(String::as_str), Some("alice"));

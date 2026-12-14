@@ -225,6 +225,9 @@ pub struct SessionConfig {
     pub session_id: String,
     /// 64 hex chars (32 bytes).
     pub session_key_hex: ZeroString,
+    /// Per-session bearer capability the proxy requires from callers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capability: Option<ZeroString>,
     pub routes: Vec<GateRoute>,
     /// Fixed loopback port; `None` = any free port.
     #[serde(default)]
@@ -270,6 +273,9 @@ pub struct ReadyLine {
     /// P7.1: route key (`db:<CRED>`) → local port of its database proxy.
     #[serde(skip_serializing_if = "std::collections::HashMap::is_empty", default)]
     pub db_ports: std::collections::HashMap<String, u16>,
+    /// Per-session bearer capability the proxy requires from callers.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub capability: Option<ZeroString>,
     /// Safe, standardized reason a gate could not become ready.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub error: Option<String>,

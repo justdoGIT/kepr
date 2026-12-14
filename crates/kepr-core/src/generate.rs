@@ -14,6 +14,12 @@ use zeroize::Zeroize;
 /// Used for all secret values throughout kepr.
 pub struct ZeroString(pub String);
 
+impl Clone for ZeroString {
+    fn clone(&self) -> Self {
+        ZeroString(self.0.clone())
+    }
+}
+
 impl Drop for ZeroString {
     fn drop(&mut self) {
         self.0.zeroize();

@@ -26,10 +26,11 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::{connect::HttpConnector, Client};
 use kepr_core::binding::Inject;
+use kepr_core::gate_journal::ResultOutcome;
 use kepr_core::generate::ZeroString;
 use zeroize::Zeroizing;
 
-use crate::journal::Log;
+use crate::journal::{record_result, Log};
 use crate::proxy::{build_client, kepr_error, Body, State, MAX_BODY};
 use crate::{dlp, forward, routes};
 
@@ -174,14 +175,15 @@ struct Key {
     own: Vec<ZeroString>,
 }
 
-/// Build, send and hand back the upstream reply; `sent` counts the
-/// request body bytes for the journal.
+/// Build and durably authorize the request before sending it upstream.
+/// `buffered` supplies body bytes for the decision when available.
 async fn send<B>(
     log: &Log<'_>,
     client: &Client<HttpsConnector<HttpConnector>, B>,
     parts: &Parts,
     key: Key,
     body: B,
+    buffered: Option<&[u8]>,
     sent: &AtomicUsize,
 ) -> Response<Body>
 where
@@ -194,17 +196,24 @@ where
     let Some(up) = up else {
         return log.reply(forward::cannot_build(), 0, None);
     };
-    match client.request(up).await {
+    let intent = match log.decision(parts.uri.query(), buffered) {
+        Ok(intent) => intent,
+        Err(r) => return *r,
+    };
+    let response = client.request(up).await;
+    let bytes = sent.load(Ordering::Relaxed);
+    let (outcome, status) = match &response {
+        Ok(resp) => (ResultOutcome::Ok, resp.status()),
+        Err(_) => (ResultOutcome::Err, StatusCode::BAD_GATEWAY),
+    };
+    let _ = record_result(log.state, &intent, outcome, status.as_u16(), bytes);
+    match response {
         Ok(resp) => {
             let (p, b) = forward::for_agent(log.state, resp, &key.inject, key.own);
-            log.emit(p.status, sent.load(Ordering::Relaxed), None);
+            log.emit(p.status, bytes, None);
             Response::from_parts(p, b)
         }
-        Err(_) => log.reply(
-            forward::upstream_failed(),
-            sent.load(Ordering::Relaxed),
-            None,
-        ),
+        Err(_) => log.reply(forward::upstream_failed(), bytes, None),
     }
 }
 
@@ -232,7 +241,16 @@ async fn upload_pack(log: &Log<'_>, parts: &Parts, body: Incoming, key: Key) -> 
         return log.reply(r, bytes.len(), Some(why));
     }
     let sent = AtomicUsize::new(bytes.len());
-    send(log, &log.state.client, parts, key, Full::new(bytes), &sent).await
+    send(
+        log,
+        &log.state.client,
+        parts,
+        key,
+        Full::new(bytes.clone()),
+        Some(&bytes),
+        &sent,
+    )
+    .await
 }
 
 /// The URL and headers of a request whose body isn't scanned, which may
@@ -260,7 +278,7 @@ async fn receive_pack(log: &Log<'_>, parts: &Parts, body: Incoming, key: Key) ->
         })
         .boxed();
     let client = build_client::<Body>(log.state.base_override.is_some());
-    send(log, &client, parts, key, body, &sent).await
+    send(log, &client, parts, key, body, None, &sent).await
 }
 
 /// Serve one request on the git route; `path` is its path on github.com.
@@ -312,6 +330,7 @@ pub async fn handle(
                 &parts,
                 key,
                 Full::new(Bytes::new()),
+                Some(&[]),
                 &sent,
             )
             .await
@@ -378,13 +397,21 @@ mod tests {
     }
 
     async fn gate(base: String) -> (String, Arc<State>) {
-        let cache = Arc::new(Cache::new(Box::new(Fixed), DEFAULT_TTL));
+        serve_gate(base, Cache::new(Box::new(Fixed), DEFAULT_TTL)).await
+    }
+
+    async fn serve_gate(base: String, cache: Cache) -> (String, Arc<State>) {
         let route = Route {
             cred: "GH".into(),
             slot: 0,
         };
         let routes: HashMap<String, Route> = [("git".to_string(), route)].into();
-        let mut st = State::new(SID.into(), SplitKey::new(&KEY).unwrap(), routes, cache);
+        let mut st = State::new(
+            SID.into(),
+            SplitKey::new(&KEY).unwrap(),
+            routes,
+            Arc::new(cache),
+        );
         st.client = build_client(true);
         st.base_override = Some(base);
         let st = Arc::new(st);
@@ -432,6 +459,24 @@ mod tests {
     }
 
     const PACK: &str = "/o/r.git/git-upload-pack";
+
+    #[tokio::test]
+    async fn durable_decision_refusal_blocks_git_push_before_upstream() {
+        let (base, mut rx) = upstream().await;
+        let cache = Cache::new(Box::new(Fixed), DEFAULT_TTL).with_durable_decisions();
+        let (gate, _) = serve_gate(base, cache).await;
+        let auth = login(&format!("alice:{}", ph()));
+        let (status, _, _) = call(
+            &gate,
+            Method::POST,
+            "/o/r/git-receive-pack",
+            &[("authorization", &auth)],
+            b"synthetic request".to_vec(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(rx.try_recv().is_err(), "upstream was contacted");
+    }
 
     #[tokio::test]
     async fn info_refs_gets_the_token_as_the_basic_password() {

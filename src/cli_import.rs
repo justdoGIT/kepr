@@ -9,7 +9,6 @@
 
 use std::collections::HashSet;
 
-use kepr_core::generate::ZeroString;
 use kepr_core::protocol::{Request, Response};
 use kepr_core::providers;
 use zeroize::Zeroizing;
@@ -25,12 +24,12 @@ pub struct Opts<'a> {
     pub yes: bool,
 }
 
-fn existing_names() -> HashSet<String> {
+fn existing_names() -> Result<HashSet<String>, &'static str> {
     match client::send_request(&Request::List) {
         Ok(Response::ListOk { credentials, .. }) => {
-            credentials.into_iter().map(|c| c.name).collect()
+            Ok(credentials.into_iter().map(|c| c.name).collect())
         }
-        _ => HashSet::new(),
+        _ => Err("could not list existing credentials"),
     }
 }
 
@@ -63,13 +62,13 @@ pub fn plan(
     (keep, skipped)
 }
 
-fn store(e: &Entry, seal: bool) -> Result<bool, String> {
+pub(crate) fn store(e: Entry, seal: bool) -> Result<bool, String> {
     let provider = seal
         .then(|| providers::detect(None, e.value.as_str()))
         .flatten();
     let req = Request::Set {
-        name: e.name.clone(),
-        value: Some(ZeroString::from_string(e.value.as_str().to_string())),
+        name: e.name,
+        value: Some(e.value),
         generate: None,
         ttl_secs: None,
         requires_consent: None,
@@ -104,23 +103,44 @@ pub fn cmd_import(file: &str, o: &Opts) -> Response {
 
 /// Plan, print, and (with --yes) store `entries`. `file` is the export
 /// to remind the user to delete.
-pub fn import_entries(mut entries: Vec<Entry>, o: &Opts, file: Option<&str>) -> Response {
+pub fn import_entries(entries: Vec<Entry>, o: &Opts, file: Option<&str>) -> Response {
+    run_import(entries, o, file, false)
+}
+
+pub(crate) fn import_discovered(entries: Vec<Entry>, o: &Opts) -> Response {
+    run_import(entries, o, None, true)
+}
+
+fn run_import(mut entries: Vec<Entry>, o: &Opts, file: Option<&str>, discovered: bool) -> Response {
     if let Some(p) = o.prefix {
         let p = cli_import_parse::kepr_name(p);
         for e in &mut entries {
             e.name = format!("{p}_{}", e.name);
         }
     }
+    let mut existing = match existing_names() {
+        Ok(names) => names,
+        Err(e) => return Response::fail(e),
+    };
     let canaries = crate::cli_policy::Canaries::planted();
-    let (entries, decoys): (Vec<_>, Vec<_>) = entries
-        .into_iter()
-        .partition(|e| !canaries.contains(e.value.as_str()));
-    let (keep, mut skipped) = plan(entries, &existing_names(), o.overwrite);
-    skipped.extend(
-        decoys
-            .into_iter()
-            .map(|e| (e.name, crate::cli_policy::CANARY_SKIP)),
-    );
+    let mut logins = crate::helper_store::Logins::default();
+    let mut failed = false;
+    entries.retain_mut(|entry| {
+        let reason = if canaries.contains(&entry.value) {
+            crate::cli_policy::CANARY_SKIP
+        } else if discovered {
+            match logins.prepare(entry, &mut existing, &canaries) {
+                Ok(()) => return true,
+                Err(reason) => reason,
+            }
+        } else {
+            return true;
+        };
+        failed |= reason != crate::cli_policy::CANARY_SKIP;
+        cli_ui::warn(&format!("skipping {}: {reason}", entry.name));
+        false
+    });
+    let (keep, skipped) = plan(entries, &existing, o.overwrite);
     for e in &keep {
         let sealed = o.seal && providers::detect(None, e.value.as_str()).is_some();
         println!("{}{}", e.name, if sealed { "  (sealed)" } else { "" });
@@ -139,16 +159,23 @@ pub fn import_entries(mut entries: Vec<Entry>, o: &Opts, file: Option<&str>) -> 
         return Response::Pong;
     }
     let (mut stored, mut sealed) = (0, 0);
-    for e in &keep {
-        match store(e, o.seal) {
+    for e in keep {
+        let name = e.name.clone();
+        match logins.store(e, o.seal) {
             Ok(s) => {
                 stored += 1;
                 sealed += usize::from(s);
             }
-            Err(err) => cli_ui::err(&format!("{}: {err}", e.name)),
+            Err(err) => {
+                failed = true;
+                cli_ui::err(&format!("{name}: {err}"));
+            }
         }
     }
     cli_ui::ok(&format!("imported {stored} credential(s), {sealed} sealed"));
+    if failed {
+        return Response::fail("some credentials could not be imported");
+    }
     if let Some(file) = file {
         cli_ui::warn(&format!(
             "{file} holds every value in plain text; delete it (shred -u {file})"
@@ -160,6 +187,7 @@ pub fn import_entries(mut entries: Vec<Entry>, o: &Opts, file: Option<&str>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kepr_core::generate::ZeroString;
 
     fn e(name: &str) -> Entry {
         Entry {

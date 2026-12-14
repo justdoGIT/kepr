@@ -1,24 +1,10 @@
 //! Generate session configuration; never copy host auth, history or credentials.
 
 use super::{
-    io::{self, Dir},
+    io::{self},
     session::Session,
 };
 use crate::cli_sandbox_workspace::{VIRTUAL_ROOT, WORKSPACE};
-use std::io::Read;
-
-const MAX_HOOK_BINARY_BYTES: usize = 128 * 1024 * 1024;
-const OMP: &[(&str, &str)] = &[
-    (
-        "package.json",
-        include_str!("../../plugins/omp/kepr/package.json"),
-    ),
-    ("index.ts", include_str!("../../plugins/omp/kepr/index.ts")),
-    (
-        "providers.ts",
-        include_str!("../../plugins/omp/kepr/providers.ts"),
-    ),
-];
 
 fn replace(env: &mut Vec<(String, String)>, key: &str, value: String) {
     env.retain(|(name, _)| name != key);
@@ -46,7 +32,11 @@ fn private_env(harness: &str, port: u16, prefix: &str, ca: bool, env: &mut Vec<(
     env.retain(|(key, _)| {
         !matches!(
             key.as_str(),
-            "CODEX_HOME" | "PI_CODING_AGENT_DIR" | "KEPR_BIN"
+            "CODEX_HOME"
+                | "PI_CODING_AGENT_DIR"
+                | "CLAUDE_CONFIG_DIR"
+                | "GEMINI_CLI_HOME"
+                | "KEPR_BIN"
         )
     });
     match harness {
@@ -87,25 +77,12 @@ fn private_env(harness: &str, port: u16, prefix: &str, ca: bool, env: &mut Vec<(
     }
 }
 
-fn hook_binary(dir: &Dir) -> Result<(), &'static str> {
-    // proc supplies the currently executing, trusted kepr image, not its memory.
-    let file = std::fs::File::open("/proc/self/exe")
-        .map_err(|_| "private workspace hook image unavailable")?;
-    let mut bytes = Vec::new();
-    file.take(MAX_HOOK_BINARY_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| "private workspace hook image unreadable")?;
-    if bytes.len() > MAX_HOOK_BINARY_BYTES {
-        return Err("private workspace hook image byte limit reached");
-    }
-    dir.write_named("kepr", &bytes, 0o500)
-}
-
 pub(super) fn stage(
     session: &Session,
     harness: &str,
     port: u16,
     ca: Option<&str>,
+    models: Option<&str>,
     env: &mut Vec<(String, String)>,
 ) -> Result<(), &'static str> {
     let name = format!("launch-{}", io::random_id()?);
@@ -129,21 +106,27 @@ pub(super) fn stage(
         config.write_named("gate-ca.crt", ca.as_bytes(), 0o400)?;
     }
     if harness == "omp" {
-        hook_binary(&config.new_child("bin")?)?;
-        let plugin = config.new_child("omp")?;
-        for (name, text) in OMP {
-            plugin.write_named(name, text.as_bytes(), 0o400)?;
-        }
         let agent = home.new_child("omp")?;
-        agent.write_named("models.yml", b"providers: {}\n", 0o600)?;
-        let extensions = agent.new_child("extensions")?;
-        let target = std::ffi::CString::new(format!("{prefix}/omp"))
-            .map_err(|_| "private workspace hook path invalid")?;
-        // SAFETY: a trusted generated target and constant name under our owned FD.
-        if unsafe { libc::symlinkat(target.as_ptr(), extensions.fd(), c"kepr".as_ptr()) } != 0 {
-            return Err("private workspace hook registration failed");
+        if port == 0 && ca.is_none() {
+            // Gate-less fallback (no sealed cloud credentials): prefer a local
+            // provider so the workspace is still usable offline/on-host.
+            agent.write_named(
+                "models.yml",
+                b"providers:\n  local-decider:\n    baseUrl: http://127.0.0.1:8710\n    api: typesafe\n    auth: none\n    models:\n      - id: decider-qwen35-2b\n        name: Local Decider (Qwen3.5-2B readout)\n        contextWindow: 8192\n        maxTokens: 1\n",
+                0o600,
+            )?;
+            agent.write_named(
+                "config.yml",
+                b"defaultProvider: local-decider\ndefaultModel: decider-qwen35-2b\nmodelRoles:\n  default: local-decider/decider-qwen35-2b\n  smol: local-decider/decider-qwen35-2b\n",
+                0o600,
+            )?;
+        } else {
+            agent.write_named(
+                "models.yml",
+                models.unwrap_or("providers: {}\n").as_bytes(),
+                0o600,
+            )?;
         }
-        extensions.sync()?;
     } else if harness == "codex" {
         home.new_child("codex")?.write_named(
             "AGENTS.md",
@@ -167,6 +150,8 @@ mod tests {
             ("PATH".into(), "/home/operator/bin".into()),
             ("CODEX_HOME".into(), "/home/operator/auth".into()),
             ("PI_CODING_AGENT_DIR".into(), "/home/operator/omp".into()),
+            ("CLAUDE_CONFIG_DIR".into(), "/home/operator/claude".into()),
+            ("GEMINI_CLI_HOME".into(), "/home/operator/gemini".into()),
             ("SSL_CERT_FILE".into(), "/tmp/host-ca.crt".into()),
             ("KEPR_GATE_URL".into(), "http://127.0.0.1:7000".into()),
         ];
@@ -183,13 +168,38 @@ mod tests {
         assert_eq!(env["KEPR_GATE_URL"], "http://127.0.0.1:7000");
         assert_eq!(env["PI_CODING_AGENT_DIR"], "/session/private/home/omp");
         assert!(!env.contains_key("CODEX_HOME"));
+        assert!(!env.contains_key("CLAUDE_CONFIG_DIR"));
+        assert!(!env.contains_key("GEMINI_CLI_HOME"));
         assert_eq!(
             env["SSL_CERT_FILE"],
             "/session/private/config/launch-example/gate-ca.crt"
         );
         assert_eq!(env["PATH"], crate::cli_sandbox_runtime::SEARCH_PATH);
+
         assert!(!env
             .values()
             .any(|v| v.contains("/home/operator") || v.contains("/tmp/host-ca")));
+    }
+    #[test]
+    fn selected_claude_and_gemini_cannot_restore_host_config_roots() {
+        for harness in ["claude", "gemini"] {
+            let mut env = vec![
+                ("CLAUDE_CONFIG_DIR".into(), "/synthetic/host-claude".into()),
+                ("GEMINI_CLI_HOME".into(), "/synthetic/host-gemini".into()),
+            ];
+            private_env(
+                harness,
+                7000,
+                "/session/private/config/test",
+                false,
+                &mut env,
+            );
+            assert!(!env.iter().any(|(name, _)| {
+                matches!(name.as_str(), "CLAUDE_CONFIG_DIR" | "GEMINI_CLI_HOME")
+            }));
+            assert!(env
+                .iter()
+                .any(|(name, value)| { name == "HOME" && value == "/session/private/home" }));
+        }
     }
 }

@@ -1,6 +1,15 @@
-# Cluster-wide release-build baseline: jobs ~= logical CPUs that actually run
-# rustc. sccache-dist currently registers 7 CPUs; raise toward 12-15 once asus
-# and gigabyte register. No -Z threads: a wide crate graph already saturates
-# the cores and each extra frontend thread multiplies per-rustc memory.
+# SCCache distributed config for kepr-gate (6 crates)
+# Local only - single wave
+
 [build]
-jobs = 7
+rustc-wrapper = "sccache"
+jobs = 4
+
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "codegen-units=4"]
+
+[env]
+SCCACHE_DIST = "1"
+SCCACHE_DIST_SCHEDULER_URL = "http://192.168.1.2:10600"
+RUSTFLAGS = "-C codegen-units=4"
+CARGO_BUILD_JOBS = "4"

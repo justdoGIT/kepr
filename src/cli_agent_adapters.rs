@@ -6,35 +6,41 @@
 // Variable names were taken from each harness's documentation as of
 // 2026-10; re-verify when a harness changes its configuration.
 
-pub enum Value {
+pub enum Value<'a> {
     /// `http://127.0.0.1:PORT/<provider><suffix>`
-    BaseUrl(&'static str, &'static str),
+    BaseUrl(&'a str, &'a str),
     /// The session placeholder for this credential NAME.
-    Placeholder(&'static str),
+    Placeholder(&'a str),
+    /// The placeholder of this exact route, even when credentials are shared.
+    RoutePlaceholder(&'a str),
 }
 
-pub struct EnvVar {
-    pub name: &'static str,
-    pub value: Value,
+pub struct EnvVar<'a> {
+    pub name: &'a str,
+    pub value: Value<'a>,
 }
 
-pub struct Adapter {
-    pub harness: &'static str,
+pub struct Adapter<'a> {
+    pub harness: &'a str,
     /// Default program to run when no argv follows `--`.
-    pub program: &'static str,
+    pub program: &'a str,
     /// (provider, credential NAME)
-    pub creds: &'static [(&'static str, &'static str)],
-    pub env: &'static [EnvVar],
+    pub creds: &'a [(&'a str, &'a str)],
+    pub env: &'a [EnvVar<'a>],
     /// Optional fixed port required by a manually configured harness.
     /// Install-backed harnesses default to a per-session ephemeral port.
     pub port: Option<u16>,
 }
 
-const fn var(name: &'static str, value: Value) -> EnvVar {
+const fn var(name: &'static str, value: Value<'static>) -> EnvVar<'static> {
     EnvVar { name, value }
 }
 
-pub const ADAPTERS: &[Adapter] = &[
+#[path = "cli_agent_adapter_config.rs"]
+mod config;
+pub(crate) use config::HarnessConfig;
+
+pub const ADAPTERS: &[Adapter<'static>] = &[
     // Claude Code: ANTHROPIC_BASE_URL + ANTHROPIC_API_KEY (sent as x-api-key).
     Adapter {
         harness: "claude",
@@ -89,13 +95,15 @@ pub const ADAPTERS: &[Adapter] = &[
         ],
         port: None,
     },
-    // oh-my-pi: the kepr extension registers a provider at KEPR_GATE_URL.
+    // oh-my-pi: models.yml routes each bundled provider at the gate; the
+    // placeholders below cover the default anthropic/cloudflare/google set.
     Adapter {
         harness: "omp",
         program: "omp",
         creds: &[
             ("anthropic", "ANTHROPIC_API_KEY"),
             ("cloudflare", "CLOUDFLARE_AI_GATEWAY_API_KEY"),
+            ("google", "GEMINI_API_KEY"),
         ],
         env: &[
             var("KEPR_PH_ANTHROPIC", Value::Placeholder("ANTHROPIC_API_KEY")),
@@ -108,6 +116,8 @@ pub const ADAPTERS: &[Adapter] = &[
                 "CLOUDFLARE_AI_GATEWAY_API_KEY",
                 Value::Placeholder("CLOUDFLARE_AI_GATEWAY_API_KEY"),
             ),
+            var("KEPR_PH_GOOGLE", Value::Placeholder("GEMINI_API_KEY")),
+            var("GEMINI_API_KEY", Value::Placeholder("GEMINI_API_KEY")),
         ],
         port: None,
     },
@@ -149,7 +159,7 @@ pub const ADAPTERS: &[Adapter] = &[
     },
 ];
 
-pub fn lookup(harness: &str) -> Result<&'static Adapter, String> {
+pub fn lookup(harness: &str) -> Result<&'static Adapter<'static>, String> {
     ADAPTERS
         .iter()
         .find(|a| a.harness == harness)
@@ -220,6 +230,38 @@ mod tests {
     }
 
     #[test]
+    fn omp_google_uses_declared_gate_placeholders_and_removes_inherited_key() {
+        let adapter = lookup("omp").unwrap();
+        let available = std::collections::HashSet::from(["GEMINI_API_KEY".into()]);
+        let routes = crate::cli_agent_run::routes_for(adapter, &available).unwrap();
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].provider, "google");
+        assert_eq!(routes[0].cred, "GEMINI_API_KEY");
+        let env = crate::cli_agent_run::build_env(
+            adapter,
+            7001,
+            &std::collections::HashMap::from([("google".into(), "kepr-ph-test".into())]),
+            [
+                ("GEMINI_API_KEY".into(), "synthetic-secret".into()),
+                ("KEPR_PH_GOOGLE".into(), "stale-placeholder".into()),
+            ]
+            .into_iter(),
+        );
+        for name in ["GEMINI_API_KEY", "KEPR_PH_GOOGLE"] {
+            assert_eq!(env.iter().filter(|(key, _)| key == name).count(), 1);
+            assert_eq!(
+                env.iter()
+                    .find(|(key, _)| key == name)
+                    .map(|(_, value)| value.as_str()),
+                Some("kepr-ph-test")
+            );
+        }
+        assert!(!env
+            .iter()
+            .any(|(_, value)| value == "synthetic-secret" || value == "stale-placeholder"));
+    }
+
+    #[test]
     fn harness_names_unique_and_placeholders_declared() {
         for a in ADAPTERS {
             assert_eq!(
@@ -232,6 +274,9 @@ mod tests {
                         assert!(a.creds.iter().any(|(_, n)| *n == c), "{}", a.harness)
                     }
                     Value::BaseUrl(p, _) => {
+                        assert!(a.creds.iter().any(|(q, _)| *q == p), "{}", a.harness)
+                    }
+                    Value::RoutePlaceholder(p) => {
                         assert!(a.creds.iter().any(|(q, _)| *q == p), "{}", a.harness)
                     }
                 }

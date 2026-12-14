@@ -52,8 +52,7 @@ pub fn aws(text: &str) -> Vec<Entry> {
     out
 }
 
-/// Same mapping as the git and docker credential helpers' names
-/// (every non-alphanumeric byte becomes `_`, port kept).
+/// Keep the original rule labels. Resolve storage names after add/ignore/ask.
 fn helper_name(prefix: &str, host: &str) -> String {
     let mapped: String = host
         .chars()
@@ -70,25 +69,28 @@ fn helper_name(prefix: &str, host: &str) -> String {
 
 /// A JSON record in the helper's own format, so switching the tool to
 /// the kepr helper finds it.
-fn helper_entry(name: String, record: serde_json::Value) -> Option<Entry> {
-    let json = Zeroizing::new(record.to_string());
-    entry(name, &json)
+fn helper_entry(name: String, record: &impl serde::Serialize) -> Option<Entry> {
+    let value = serde_json::to_string(record).ok()?.into();
+    Some(Entry { name, value })
 }
 
-/// `~/.git-credentials`: `https://user:token@host` per line, stored as
-/// `GIT_<HOST>` in git-credential-kepr's format.
+/// `~/.git-credentials`: keep the protocol alongside the host and port.
 pub fn git_credentials(text: &str) -> Vec<Entry> {
     text.lines()
         .filter_map(|l| {
-            let rest = l.trim().split_once("://")?.1;
-            let (userinfo, host) = rest.rsplit_once('@')?;
+            let (protocol, rest) = l.trim().split_once("://")?;
+            let (userinfo, host) = rest.split('/').next()?.rsplit_once('@')?;
             let (user, token) = userinfo.split_once(':')?;
-            let host = host.split('/').next()?;
-            if token.is_empty() {
+            if token.is_empty() || host.is_empty() || protocol.is_empty() {
                 return None;
             }
-            let record = serde_json::json!({"host": host, "username": user, "password": token});
-            helper_entry(helper_name("GIT_", host), record)
+            let record = crate::helper_git::GitCred {
+                host: host.into(),
+                protocol: protocol.to_ascii_lowercase(),
+                username: user.into(),
+                password: token.into(),
+            };
+            helper_entry(helper_name("GIT_", host), &record)
         })
         .collect()
 }
@@ -164,8 +166,7 @@ pub fn yaml_tokens(text: &str, prefix: &str) -> Vec<Entry> {
     out
 }
 
-/// `~/.docker/config.json`: base64 `user:password` per registry, stored
-/// as `DOCKER_<HOST>` in docker-credential-kepr's format.
+/// `~/.docker/config.json`: base64 `user:password` per registry.
 pub fn docker(text: &str) -> Vec<Entry> {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(text) else {
         return Vec::new();
@@ -178,10 +179,12 @@ pub fn docker(text: &str) -> Vec<Entry> {
         .filter_map(|(url, a)| {
             let raw = Zeroizing::new(b64.decode(a["auth"].as_str()?).ok()?);
             let (user, pass) = std::str::from_utf8(&raw).ok()?.split_once(':')?;
-            let host = url.split_once("://").map_or(url.as_str(), |(_, r)| r);
-            let host = host.split('/').next()?;
-            let record = serde_json::json!({"ServerURL": url, "Username": user, "Secret": pass});
-            helper_entry(helper_name("DOCKER_", host), record)
+            let record = crate::helper_docker::DockerCred {
+                server_url: url.clone(),
+                username: user.into(),
+                secret: pass.into(),
+            };
+            helper_entry(helper_name("DOCKER_", &record.host().ok()?), &record)
         })
         .collect()
 }
@@ -302,7 +305,7 @@ mod tests {
             n(git_credentials("https://me:ghp_x@github.com\n")),
             [p(
                 "GIT_GITHUB_COM",
-                r#"{"host":"github.com","password":"ghp_x","username":"me"}"#
+                r#"{"host":"github.com","protocol":"https","username":"me","password":"ghp_x"}"#
             )]
         );
         assert_eq!(
@@ -337,7 +340,7 @@ mod tests {
             n(docker(d)),
             [p(
                 "DOCKER_GHCR_IO",
-                r#"{"Secret":"secret","ServerURL":"ghcr.io","Username":"me"}"#
+                r#"{"ServerURL":"ghcr.io","Username":"me","Secret":"secret"}"#
             )]
         );
     }

@@ -10,11 +10,15 @@ jobs:
     runs-on: ci-standard
     steps:
       - name: Run trusted PR reviewer
-        uses: https://forgejo.kepr.dev/justdoGIT/ci-templates@07b435275326935d004abee9fa0f35d2b7c4b2d3
+        uses: https://forgejo.kepr.dev/justdoGIT/ci-templates@16c1b2b56e553f70a12af766d2552e599f9c23bb
         env:
-          FORGEJO_TOKEN: ${{ secrets.CI_API_TOKEN || secrets.GITHUB_TOKEN }}
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          # Keep the repository-scoped diff reader and issue writer separate.
+          # Do not pass an external model key; use the reviewer's local rules.
+          PR_REVIEW_TOKEN: ${{ secrets.PR_REVIEW_TOKEN_RO }}
+          PR_COMMENT_TOKEN: ${{ secrets.PR_REVIEW_TOKEN_RW }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           REPO: ${{ github.repository }}
           FORGEJO_URL: ${{ github.server_url }}
           BASE_REF: ${{ github.event.pull_request.base.ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}

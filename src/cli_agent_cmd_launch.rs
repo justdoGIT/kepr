@@ -13,11 +13,22 @@ pub(super) const FLAGS: &[&str] = &[
     "--workspace",
     "--workspace-session",
     "--window",
+    "--display",
 ];
 
 pub(super) fn take(a: &mut AgentArgs, raw: &[String], mut i: usize) -> Result<usize, String> {
     match raw[i].as_str() {
         "--compatibility" => a.compatibility = true,
+        "--display" => {
+            i += 1;
+            let backend = raw.get(i).ok_or("--display needs wayland or x11")?;
+            if !matches!(backend.as_str(), "wayland" | "x11") {
+                return Err("--display needs wayland or x11".into());
+            }
+            if a.session.display.replace(backend.clone()).is_some() {
+                return Err("--display may be supplied only once".into());
+            }
+        }
         "--window" => a.open_window = true,
         "--workspace" => {
             i += 1;
@@ -63,6 +74,7 @@ pub(super) fn defaults(a: &mut AgentArgs) -> Result<(), String> {
             || a.security_preset.is_some()
             || a.open_window
             || a.session.workspace_session.is_some()
+            || a.session.display.is_some()
             || a.session.workspace_source.is_some()
         {
             Err("launch security options require agent run".into())
@@ -89,6 +101,14 @@ pub(super) fn defaults(a: &mut AgentArgs) -> Result<(), String> {
     }
     if a.no_sandbox && (a.isolate_net || a.target.as_deref() == Some("codex")) {
         return Err("network isolation and Codex protection require the sandbox".into());
+    }
+    if a.session.display.is_some() {
+        if !a.compatibility || a.no_sandbox {
+            return Err("--display requires sandboxed --compatibility; protected launches cannot expose the host display".into());
+        }
+        // A separate network namespace blocks host abstract Unix sockets,
+        // including X11 fallback and session buses outside filesystem masks.
+        a.isolate_net = true;
     }
     if !a.compatibility {
         a.strict_sandbox = true;
