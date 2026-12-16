@@ -310,8 +310,8 @@ jobs:
           echo "=== Posting review comments ==="
           # Parse findings in one pass: preserve embedded pipes/FINDING| in
           # descriptions (Bash's final read variable keeps everything after
-          # the 4th pipe), default missing severity to P2, escape pipes in
-          # Markdown table cells, and avoid duplicate grep counts.
+          # the 4th pipe), default missing severity to P2, skip non-integer
+          # lines, escape table-cell pipes, and emit a single zero count.
           if ! grep -q '^FINDING|' "$REVIEW_FILE"; then
             post_comment "## Pi Agent Review (openrouter / $USED_MODEL)
 
