@@ -47,7 +47,7 @@ jobs:
           elif git rev-parse --verify "origin/${BASE_REF:-main}" >/dev/null 2>&1; then
             DIFF_LINES=$(git diff "origin/${BASE_REF:-main}...HEAD" | wc -l || echo "0")
           elif command -v gh >/dev/null 2>&1; then
-            DIFF_LINES=$(gh pr diff "$PR" 2>/dev/null | wc -l || echo "0")
+            DIFF_LINES=$(timeout 30 gh pr diff "$PR" 2>/dev/null | wc -l || echo "0")
           fi
           echo "lines=$DIFF_LINES" >> "$GITHUB_OUTPUT"
           echo "Diff lines: $DIFF_LINES"
@@ -102,10 +102,10 @@ jobs:
           post_comment() {
             local body="$1"
             if command -v gh >/dev/null 2>&1; then
-              gh pr comment "$PR" --body "$body"
+              timeout 30 gh pr comment "$PR" --body "$body"
               return
             fi
-            curl -fsS -X POST \
+            curl -fsS --connect-timeout 10 --max-time 30 -X POST \
               -H "Authorization: Bearer $GITHUB_TOKEN" \
               -H "Accept: application/vnd.github+json" \
               "https://api.github.com/repos/${REPO}/issues/${PR}/comments" \
@@ -151,7 +151,7 @@ jobs:
           )
           # Query live free models from OpenRouter dynamically.
           LIVE_MODELS=$(mktemp)
-          if curl -fsS --max-time 5 https://openrouter.ai/api/v1/models \
+          if curl -fsS --connect-timeout 5 --max-time 5 https://openrouter.ai/api/v1/models \
                | jq -r '.data[] | select(.id | endswith(":free")) | .id' > "$LIVE_MODELS"; then
             while IFS= read -r live_m; do
               already_listed=false
@@ -189,14 +189,14 @@ jobs:
               echo "WARNING: local branch diff failed; trying the GitHub API" >&2
             fi
           elif command -v gh >/dev/null 2>&1; then
-            if ! gh pr diff "$PR" > "$DIFF_FILE" 2>"$DIFF_ERR"; then
+            if ! timeout 30 gh pr diff "$PR" > "$DIFF_FILE" 2>"$DIFF_ERR"; then
               echo "WARNING: gh diff failed; trying the GitHub API" >&2
             fi
           fi
 
           if [[ ! -s "$DIFF_FILE" ]]; then
             # GitHub diff API fallback if local git diff was empty.
-            if ! curl -fsSL -H "Authorization: Bearer $GITHUB_TOKEN" \
+            if ! curl -fsSL --connect-timeout 10 --max-time 30 -H "Authorization: Bearer $GITHUB_TOKEN" \
               -H "Accept: application/vnd.github.v3.diff" \
               "https://api.github.com/repos/${REPO}/pulls/${PR}" > "$DIFF_FILE" 2>"$DIFF_ERR"; then
               echo "ERROR: GitHub diff API request failed" >&2
@@ -340,10 +340,6 @@ jobs:
           echo "Posted $COMMENT_COUNT inline review comments"
 
           # ── Post summary comment ────────────────────────────────────
-          TOTAL=$(grep -c '^FINDING|'           "$REVIEW_FILE" || echo 0)
-          P1=$(   grep -c '^FINDING|[^|]*|[^|]*|P1|' "$REVIEW_FILE" || echo 0)
-          P2=$(   grep -c '^FINDING|[^|]*|[^|]*|P2|' "$REVIEW_FILE" || echo 0)
-
           SUMMARY_TMP=$(mktemp)
           {
             printf '## Pi Agent Review (%s / %s)\n\n' "openrouter" "$USED_MODEL"
@@ -353,7 +349,8 @@ jobs:
             printf '|----------|------|------|-------------|\n'
             while IFS='|' read -r _ path line severity desc; do
               [[ -n "$path" ]] || continue
-              printf "| %s | \`%s\` | %s | %s |\n" "$severity" "$path" "$line" "$desc"
+              safe_desc="${desc//|/\\|}"
+              printf "| %s | \`%s\` | %s | %s |\n" "$severity" "$path" "$line" "$safe_desc"
             done < <(grep '^FINDING|' "$REVIEW_FILE")
           } > "$SUMMARY_TMP"
           post_comment "$(cat "$SUMMARY_TMP")"
