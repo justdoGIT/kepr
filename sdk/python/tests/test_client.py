@@ -27,17 +27,37 @@ class FakeDaemon:
         self.srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.srv.bind(self.path)
         self.srv.listen(4)
-        threading.Thread(target=self._serve, daemon=True).start()
+        self._closed = False
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    @staticmethod
+    def _recv_exact(conn, n):
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = conn.recv(n - len(buf))
+            if not chunk:
+                return None
+            buf.extend(chunk)
+        return bytes(buf)
 
     def _serve(self):
-        while True:
+        while not self._closed:
             try:
                 conn, _ = self.srv.accept()
             except OSError:
                 return
             with conn:
-                (n,) = struct.unpack(">I", conn.recv(4, socket.MSG_WAITALL))
-                req = json.loads(conn.recv(n, socket.MSG_WAITALL))
+                if self._closed:
+                    return
+                hdr = self._recv_exact(conn, 4)
+                if hdr is None:
+                    continue
+                (n,) = struct.unpack(">I", hdr)
+                body = self._recv_exact(conn, n)
+                if body is None:
+                    continue
+                req = json.loads(body)
                 self.seen.append(req)
                 out = json.dumps(self.reply(req)).encode()
                 conn.sendall(struct.pack(">I", len(out)) + out)
@@ -45,6 +65,14 @@ class FakeDaemon:
                     self.after(conn)
 
     def close(self):
+        self._closed = True
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(1)
+                s.connect(self.path)
+        except OSError:
+            pass
+        self._thread.join(timeout=5)
         self.srv.close()
 
 
