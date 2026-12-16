@@ -144,15 +144,16 @@ fn the_debian_scripts_register_and_unregister_the_pam_profile() {
         !code.contains("--enable"),
         "installing the package must not switch login unlock on"
     );
-    let rm = text("packaging/debian/postrm");
-    assert!(rm.contains("pam-auth-update --package --remove kepr"));
-    assert!(rm.contains("remove") && rm.contains("purge"));
+    let pre = text("packaging/debian/prerm");
+    assert!(pre.contains("[ \"$1\" = remove ]"));
+    assert!(pre.contains("pam-auth-update --package --remove kepr"));
+    assert!(!text("packaging/debian/postrm").contains("pam-auth-update"));
     use std::os::unix::fs::PermissionsExt;
-    let mode = fs::metadata(root().join("packaging/debian/postrm"))
+    let mode = fs::metadata(root().join("packaging/debian/prerm"))
         .unwrap()
         .permissions()
         .mode();
-    assert_eq!(mode & 0o111, 0o111, "postrm must be executable");
+    assert_ne!(mode & 0o100, 0, "prerm must be executable by its owner");
 }
 
 #[test]

@@ -77,6 +77,14 @@ pub(super) fn init(plan: &Plan, relay: Option<UnixStream>) -> ! {
             None
         }
     };
+    if let Some(display) = plan.display.as_ref() {
+        if plan.workspace.is_some() || !plan.isolate_net {
+            die("host display access requires compatibility network isolation");
+        }
+        if let Err(error) = display.setup() {
+            die(&error);
+        }
+    }
     // T12.52: no fd the caller left open reaches pid 1, the acceptors or
     // the harness; only the acceptors' relay socket is kept (dropped
     // before the harness forks). It runs before the harness's Landlock

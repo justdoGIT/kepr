@@ -1,6 +1,6 @@
 // limit.rs — per-IP request limit: at most `per_minute` requests in each
-// 60-second window. The table is bounded: when it is full, windows that
-// have ended are dropped first, then the new address is refused.
+// 60-second window. Each new window clears the table. At capacity, an
+// untracked address waits for the next window.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -9,7 +9,8 @@ const MAX_TRACKED: usize = 65_536;
 
 pub struct RateLimit {
     per_minute: u32,
-    seen: HashMap<IpAddr, (u64, u32)>,
+    seen: HashMap<IpAddr, u32>,
+    window: u64,
 }
 
 impl RateLimit {
@@ -17,30 +18,57 @@ impl RateLimit {
         Self {
             per_minute,
             seen: HashMap::new(),
+            window: 0,
         }
     }
 
     /// Count one request from `ip` at `now`; false when over the limit.
     pub fn allow(&mut self, ip: IpAddr, now: u64) -> bool {
         let window = now / 60;
+        if window > self.window {
+            self.seen.clear();
+            self.window = window;
+        }
         if self.seen.len() >= MAX_TRACKED && !self.seen.contains_key(&ip) {
-            self.seen.retain(|_, (w, _)| *w == window);
-            if self.seen.len() >= MAX_TRACKED {
-                return false;
-            }
+            return false;
         }
-        let e = self.seen.entry(ip).or_insert((window, 0));
-        if e.0 != window {
-            *e = (window, 0);
+        let count = self.seen.entry(ip).or_default();
+        if *count >= self.per_minute {
+            return false;
         }
-        e.1 += 1;
-        e.1 <= self.per_minute
+        *count += 1;
+        true
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_maximum_rate_counter_cannot_wrap() {
+        let mut limiter = RateLimit::new(u32::MAX);
+        let ip = "192.0.2.1".parse().unwrap();
+        assert!(limiter.allow(ip, 60));
+        limiter.seen.insert(ip, u32::MAX - 1);
+        assert!(limiter.allow(ip, 60));
+        assert!(!limiter.allow(ip, 61));
+        assert!(limiter.allow(ip, 120));
+    }
+
+    #[test]
+    fn a_full_table_preserves_current_limits_and_recovers_next_minute() {
+        let mut limiter = RateLimit::new(1);
+        for i in 0..MAX_TRACKED as u32 {
+            assert!(limiter.allow(IpAddr::from(i.to_be_bytes()), 60));
+        }
+        let known = IpAddr::from([0, 0, 0, 0]);
+        let other = IpAddr::from([192, 0, 2, 1]);
+        assert!(!limiter.allow(other, 61));
+        assert!(!limiter.allow(known, 59));
+        assert!(limiter.allow(other, 120));
+        assert!(limiter.allow(known, 120));
+    }
 
     #[test]
     fn each_address_gets_its_own_window() {

@@ -22,7 +22,7 @@ pub fn cmd_usage(days: Option<u32>) -> Response {
         return r;
     };
     if !chain_intact {
-        cli_ui::warn("audit log failed verification; run `kepr audit-verify`");
+        cli_ui::warn("audit log failed verification; run `kepr audit verify`");
     }
     let window = since
         .as_deref()

@@ -16,6 +16,22 @@ updates:
     groups:
       cargo-minor-patch:
         update-types: ["minor", "patch"]
+    # Holds the resolver owns rather than a `Cargo.toml` range: `aes`,
+    # ml-kem and keccak raise their MSRV to 1.89 while kepr builds on
+    # 1.88, and bindgen 0.73.1+ / prettyplease 0.4 break the single-syn
+    # pairing the FIPS build needs (see the `cfg(any())` block in
+    # Cargo.toml).
+    ignore:
+      - dependency-name: "aes"
+        versions: [">= 0.9.3"]
+      - dependency-name: "bindgen"
+        versions: [">= 0.73.1"]
+      - dependency-name: "keccak"
+        versions: [">= 0.2.3"]
+      - dependency-name: "ml-kem"
+        versions: [">= 0.3.5"]
+      - dependency-name: "prettyplease"
+        versions: [">= 0.4.0"]
 
   - package-ecosystem: npm
     directory: "/docs"

@@ -46,6 +46,21 @@ mod tests {
     }
 
     #[test]
+    fn audit_verify_shares_the_legacy_parser_without_capturing_anchor_args() {
+        for argv in [
+            &["--json", "audit", "verify"][..],
+            &["audit", "--no-color", "verify", "--json"],
+        ] {
+            let args = parse(argv);
+            assert_eq!(args.command, parse(&["audit-verify"]).command);
+            assert!(args.json);
+            assert!(args.name.is_none());
+        }
+        let anchored = ["verify", "--anchor", "--json"].map(String::from);
+        assert!(!unanchored_audit_verify(&anchored));
+    }
+
+    #[test]
     fn bare_exec_options_allow_command_without_separator() {
         let bare = parse(&["exec", "env", "API_KEY,DB", "/usr/bin/env"]);
         let dashed = parse(&["exec", "--env", "API_KEY,DB", "--", "/usr/bin/env"]);

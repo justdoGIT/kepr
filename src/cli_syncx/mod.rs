@@ -9,7 +9,7 @@
 //   import      T11.17 kepr sync import --from SRC [--prefix P]
 //   bundle      T6.09  kepr export --encrypted -o FILE; kepr import FILE
 //                      (cli_import.rs hands a bundle file over here)
-//   sync_now    T6.10  kepr sync remote add|ls|rm, kepr sync now
+//   sync_now    T6.10  kepr sync remote-add|remote-ls|remote-rm, kepr sync now
 //   folder      T6.02  kepr folder share FOLDER --to …; kepr folder import FILE
 //   quorum      T7.12  kepr quorum set|request|approve|sign|ls
 //   transport,  T6.10  where device bundles live: dir:, git:, s3:, rsync:
@@ -64,7 +64,7 @@ pub const HELP: &str = "\
                                        SSH and gated ones are listed by name only
   import BUNDLE [--prefix P] [--overwrite] [--yes]
                                        open a bundle: create / update / unchanged per credential
-  sync remote add|rm URL | sync remote ls
+  sync remote-add URL | sync remote-ls | sync remote-rm URL
                                        where devices meet: dir:PATH, git:URL,
                                        s3:BUCKET[/PREFIX], rsync:PATH or
                                        rsync:HOST:/PATH (rsync CLI; SSH for remote hosts)
@@ -82,6 +82,11 @@ pub const HELP: &str = "\
   quorum approve ID [--with APPROVAL]  approve as the owner here (polkit), or add a device's
   quorum sign REQUEST | quorum ls      on an enrolled device: approve and print the approval
 ";
+
+pub const SYNC_USAGE: &str = "usage: kepr sync push --map FILE [--dry-run]
+       kepr sync import --from SRC [--prefix P] [--name-prefix N] [--seal] [--overwrite] [--yes]
+       kepr sync remote-add URL | sync remote-ls | sync remote-rm URL
+       kepr sync now [--remote URL]";
 
 /// Refuse flags a subcommand doesn't know: a typo like `--dryrun` must
 /// never turn a dry run into a real push.
@@ -123,11 +128,15 @@ pub fn dispatch(verb: &str, args: &[String]) -> Response {
             &["--seal", "--overwrite", "--yes"],
         )
         .map(|()| import::cmd_import(rest)),
-        Some("remote") => Ok(sync_now::cmd_remote(rest)),
+        Some("remote") => Ok(sync_now::cmd_remote(
+            rest.first().map(String::as_str),
+            rest.get(1..).unwrap_or_default(),
+        )),
+        Some("remote-add") => Ok(sync_now::cmd_remote(Some("add"), rest)),
+        Some("remote-ls") => Ok(sync_now::cmd_remote(Some("ls"), rest)),
+        Some("remote-rm") => Ok(sync_now::cmd_remote(Some("rm"), rest)),
         Some("now") => check_flags(rest, &["--remote"], &[]).map(|()| sync_now::cmd_now(rest)),
-        _ => Err("usage: kepr sync push --map FILE [--dry-run] | sync import --from SRC \
-                  | sync remote add|ls|rm | sync now"
-            .into()),
+        _ => Err(SYNC_USAGE.into()),
     };
     r.unwrap_or_else(Response::fail)
 }

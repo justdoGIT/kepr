@@ -237,12 +237,13 @@ journalctl -t kepr-daemon KEPR_OP=get KEPR_RESULT=fail
 
 The credential **value is never logged.**
 
-The daemon also maintains a hash-chained append-only record at
-`/var/lib/kepr/audit.log`. Startup verifies the complete chain. If a
-process dies while appending, the final line that lacks its terminating
-newline is dropped; every complete line is still verified, and a
-newline-terminated malformed record remains a hard startup failure so
-edits and reordering are not silently accepted.
+The daemon also maintains a hash-chained record in `/var/lib/kepr/audit.log`
+for system mode and `$XDG_STATE_HOME/kepr/audit.log` for user mode. It syncs
+records before advancing the chain head. Startup verifies new entries from a
+validated checkpoint and periodically walks the whole file. `kepr audit verify`
+always walks the full committed log. Before shortening an incomplete final
+record, recovery durably stores its bytes in a private `audit.log.torn-*` file.
+An invalid newline-terminated record in the verified range stops startup.
 
 ### 3.4 Hardening (`systemd/kepr.service`)
 

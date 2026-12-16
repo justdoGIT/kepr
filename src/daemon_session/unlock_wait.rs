@@ -137,6 +137,11 @@ fn needs_key(r: &Request) -> bool {
     matches!(
         r,
         Request::Get { .. }
+            | Request::Store(
+                kepr_core::protocol_store::StoreRequest::HelperLookup { .. }
+                    | kepr_core::protocol_store::StoreRequest::HelperSet { .. }
+                    | kepr_core::protocol_store::StoreRequest::HelperErase { .. }
+            )
             | Request::Set { .. }
             | Request::RecordSet { .. }
             | Request::Records(_)

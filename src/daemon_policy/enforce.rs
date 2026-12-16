@@ -19,6 +19,7 @@ use kepr_core::protocol::{Request, Response};
 use kepr_core::protocol_records::RecordsRequest;
 use kepr_core::protocol_session::SessionRequest;
 use kepr_core::protocol_sharing::SharingRequest;
+use kepr_core::protocol_store::StoreRequest;
 
 use crate::audit::{self, AuditEvent, AuditResult};
 
@@ -120,6 +121,12 @@ fn governed(
     get_op: impl FnOnce() -> &'static str,
 ) -> Option<Governed> {
     Some(match request {
+        Request::Store(
+            StoreRequest::HelperLookup { name } | StoreRequest::HelperErase { name, .. },
+        ) => (get_op(), vec![name.to_uppercase()], vec![], None),
+        Request::Store(StoreRequest::HelperSet { name, .. }) => {
+            ("set", vec![name.to_uppercase()], vec![], None)
+        }
         // `kepr serve` (T11.19) reads through `GetQuiet`, `--pull` (T3.06)
         // through `FetchFd`: the same read.
         Request::Get { name, .. }

@@ -12,6 +12,10 @@ permissions:
   contents: read
   id-token: write # OIDC authentication with CodSpeed
 
+env:
+  # .cargo/config.toml wraps rustc with sccache; hosted runners do not install it.
+  RUSTC_WRAPPER: ""
+
 concurrency:
   group: codspeed-${{ github.ref }}
   cancel-in-progress: true
@@ -32,10 +36,10 @@ jobs:
         with:
           toolchain: stable
 
-      - uses: Swatinem/rust-cache@c8037a86dde8214a8310e9f54a8fc61ab362aa31 # v2
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
 
       - name: Install cargo-codspeed
-        uses: taiki-e/install-action@86f7a0ffb25f40114606501a311ebcfaf882ea32 # v2
+        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2
         with:
           tool: cargo-codspeed
 
@@ -43,7 +47,7 @@ jobs:
         run: cargo codspeed build -m simulation -p kepr-core
 
       - name: Run the benchmarks
-        uses: CodSpeedHQ/action@78102a468f96d8e0ccb92d0ec49425753fc42062 # v5.6.0
+        uses: CodSpeedHQ/action@ca909ca8b60401c041f627a1d9117aa90dce9524 # v5.8.1
         with:
           mode: simulation
           run: cargo codspeed run -p kepr-core

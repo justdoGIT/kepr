@@ -94,13 +94,14 @@ pub fn gate_program() -> Vec<libc::sock_filter> {
     build(&gate_denied(), true, &[])
 }
 
-/// Socket families a private-workspace harness never needs: host or
-/// abstract Unix sockets, netlink, packet and vsock. Internet families
-/// stay allowed, and `socketpair` is untouched, so local IPC and the
-/// loopback gate relay keep working.
-pub fn workspace_denied_families() -> [i64; 4] {
+/// Socket families a private-workspace harness never needs: netlink,
+/// packet and vsock. AF_UNIX is allowed because private workspaces run
+/// in an isolated mount+network namespace, so abstract sockets are
+/// netns-local and filesystem sockets resolve inside the workspace mount;
+/// omp/pi-natives file locks and local daemon sockets also require it.
+/// Internet families stay allowed, and `socketpair` is untouched.
+pub fn workspace_denied_families() -> [i64; 3] {
     [
-        libc::AF_UNIX as i64,
         libc::AF_VSOCK as i64,
         libc::AF_NETLINK as i64,
         libc::AF_PACKET as i64,
@@ -213,12 +214,7 @@ mod tests {
                     libc::_exit(2);
                 }
             }
-            for family in [
-                libc::AF_UNIX,
-                libc::AF_VSOCK,
-                libc::AF_NETLINK,
-                libc::AF_PACKET,
-            ] {
+            for family in [libc::AF_VSOCK, libc::AF_NETLINK, libc::AF_PACKET] {
                 // SAFETY: fixed socket arguments; no connect or external traffic.
                 let fd = unsafe { libc::socket(family, libc::SOCK_STREAM, 0) };
                 if fd != -1 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EPERM) {
@@ -228,17 +224,21 @@ mod tests {
                     }
                 }
             }
-            // SAFETY: create an ordinary TCP socket, without connecting it.
-            let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
-            if fd < 0 {
-                // SAFETY: terminate only this isolated test child.
-                unsafe {
-                    libc::_exit(4);
+            // AF_UNIX is allowed: workspace is netns/mount-isolated and omp/pi-natives
+            // use abstract sockets for local file locks and daemon IPC.
+            for family in [libc::AF_UNIX, libc::AF_INET] {
+                // SAFETY: create an ordinary socket, without connecting it.
+                let fd = unsafe { libc::socket(family, libc::SOCK_STREAM, 0) };
+                if fd < 0 {
+                    // SAFETY: terminate only this isolated test child.
+                    unsafe {
+                        libc::_exit(4);
+                    }
                 }
-            }
-            // SAFETY: close the newly owned socket.
-            unsafe {
-                libc::close(fd);
+                // SAFETY: close the newly owned socket.
+                unsafe {
+                    libc::close(fd);
+                }
             }
             let mut pair = [-1; 2];
             // SAFETY: socketpair writes two descriptors to a valid array; local IPC only.
@@ -357,7 +357,7 @@ mod tests {
     }
 
     #[test]
-    fn workspace_gate_allows_only_internet_socket_families() {
+    fn workspace_gate_allows_internet_and_unix_socket_families() {
         let eperm = libc::SECCOMP_RET_ERRNO | libc::EPERM as u32;
         let allow = libc::SECCOMP_RET_ALLOW;
         let workspace = workspace_program();
@@ -368,13 +368,18 @@ mod tests {
                 "family {family}"
             );
         }
-        for family in [libc::AF_INET as u64, libc::AF_INET6 as u64] {
+        for family in [
+            libc::AF_INET as u64,
+            libc::AF_INET6 as u64,
+            libc::AF_UNIX as u64,
+        ] {
             assert_eq!(
                 eval(&workspace, AUDIT_ARCH, libc::SYS_socket, family),
-                allow
+                allow,
+                "family {family}"
             );
         }
-        // Local IPC needs no host socket: socketpair stays allowed.
+        // Local IPC still works via socketpair.
         assert_eq!(
             eval(
                 &workspace,
@@ -499,16 +504,19 @@ mod tests {
                 );
                 failed |= i32::from(!fails_with(r, libc::EPERM));
             }
-            // Internet families still work, as does socketpair for local IPC.
-            let fd = libc::syscall(
-                libc::SYS_socket,
-                libc::AF_INET as libc::c_ulong,
-                libc::SOCK_STREAM as libc::c_ulong,
-                0usize,
-            );
-            failed |= i32::from(fd < 0) << 1;
-            if fd >= 0 {
-                libc::close(fd as i32);
+            // Internet and AF_UNIX still work (workspace is netns/mount-isolated;
+            // abstract sockets are needed for omp/pi-natives local locks).
+            for (bit, family) in [(1u8, libc::AF_INET), (2, libc::AF_UNIX)] {
+                let fd = libc::syscall(
+                    libc::SYS_socket,
+                    family as libc::c_ulong,
+                    libc::SOCK_STREAM as libc::c_ulong,
+                    0usize,
+                );
+                failed |= i32::from(fd < 0) << bit;
+                if fd >= 0 {
+                    libc::close(fd as i32);
+                }
             }
             let mut pair = [0i32; 2];
             let r = libc::syscall(
@@ -522,9 +530,9 @@ mod tests {
                 libc::close(pair[0]);
                 libc::close(pair[1]);
             }
-            failed |= i32::from(r != 0) << 2;
+            failed |= i32::from(r != 0) << 3;
             failed
         });
-        assert_eq!(code, 0, "bit 0 family, 1 AF_INET, 2 socketpair");
+        assert_eq!(code, 0, "bit 0 family, 1 AF_INET, 2 AF_UNIX, 3 socketpair");
     }
 }

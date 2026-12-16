@@ -23,7 +23,7 @@ files. Sealed agent credentials cannot be retrieved through plaintext APIs.
 kepr agent add ANTHROPIC_API_KEY --for anthropic
 kepr agent add XAI_API_KEY --for xai
 kepr agent ls                       # Sealed names and destination bindings
-kepr agent install omp              # One-time OMP integration
+kepr agent install omp --port 8787  # One-time OMP config (fixed port)
 kepr agent run omp                  # Protected snapshot of current folder
 kepr agent install grok             # Grok Build, NOT community grok-cli
 kepr agent run grok
@@ -40,7 +40,8 @@ selora`; OpenAI and AgentRouter instead require their selected `env_key`
 credential. Arguments after `--` start with the executable.
 
 If your current session was not launched through Kepr, relaunch with
-`kepr agent run <harness>`; installing a plugin does not retrofit protection.
+`kepr agent run <harness>`; installing a harness config does not retrofit
+protection.
 
 ### Deliver Ordinary Secrets to Your Own Process
 
@@ -77,19 +78,21 @@ availability is implied by these routes.
 ## Integration Paths and Session Ports
 
 - OMP host configuration: `$PI_CODING_AGENT_DIR/models.yml`, otherwise
-  `${XDG_CONFIG_HOME:-~/.config}/omp/agent/models.yml`; its extension goes in
-  the same agent directory's `extensions/kepr/`.
-- Grok Build: `~/.grok/config.toml`; plugin source:
-  `~/.local/share/kepr/plugins/grok/kepr/`, registered by the installer.
+  `${XDG_CONFIG_HOME:-~/.config}/omp/agent/models.yml`. `kepr agent install
+  omp --port N` rewrites only OMP's bundled provider ids; each `baseUrl`
+  points at the gate and each `apiKey` names a `KEPR_PH_*` placeholder.
+- Grok Build: `~/.grok/config.toml` via `kepr agent install grok`. Session
+  env supplies its placeholders and gate base URL.
 - Community grok-cli: distinct from Grok Build, although both execute `grok`;
   select the correct binary on `PATH`. Session env supplies its placeholders
   and `GROK_BASE_URL`.
-- Session ports are dynamic by default. Use supplied `KEPR_GATE_URL` and
-  placeholders, not a hard-coded port 7878 or plaintext config values.
+- Session ports are dynamic by default. OMP is the exception: a non-private
+  `kepr agent run omp` reuses the port recorded by `install` unless `--port`
+  gives another. Use supplied `KEPR_GATE_URL` and placeholders, not a
+  hard-coded port or plaintext config values.
 - Protected launches generate a private home: host configs/auth/history are
-  not copied wholesale. OMP receives an embedded extension and generated empty
-  `models.yml`; Grok Build host plugin installation does not prove its hooks
-  are loaded inside that private home.
+  not copied wholesale. OMP receives a generated `models.yml` for the
+  session; a host config edit does not prove a private session used it.
 
 For native command names, use `kepr agent shim HARNESS` and follow its PATH
 instructions rather than a wrapper that accidentally passes flags to Kepr.

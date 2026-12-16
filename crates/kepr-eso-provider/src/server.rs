@@ -2,14 +2,23 @@
 // there's no HTTP framework dependency — the server handles at most a
 // few ESO polling requests per minute.
 
+use std::collections::HashMap;
 use std::io::Write;
 use std::net::TcpStream;
+use std::time::{Duration, Instant};
 
-use crate::http::{ct_eq, parse_request, write_response, HttpRequest, MAX_BATCH_KEYS};
-
+use kepr_core::generate::ZeroString;
+use kepr_core::protocol::{Request, Response, TIMEOUT_SECS};
 use serde::{Deserialize, Serialize};
 
 use crate::client::send_request;
+use crate::http::{
+    ct_eq, parse_request, write_response, HttpRequest, ResponseWriter, MAX_BATCH_KEYS,
+};
+
+// Even when every successful value fits in one daemon frame, 100 such
+// values per worker can exceed the provider's deployment memory limit.
+const MAX_BATCH_VALUE_BYTES: usize = 256 * 1024;
 
 /// Mirror daemon's `store::validate_name` so bad names are rejected early.
 fn validate_name(name: &str) -> Result<(), String> {
@@ -31,17 +40,17 @@ fn validate_name(name: &str) -> Result<(), String> {
 
 // ── Webhook API types ─────────────────────────────────────────────────
 
-#[derive(Debug, Serialize)]
-struct SecretValue {
-    name: String,
-    value: String,
+#[derive(Serialize)]
+struct SecretValue<'a> {
+    name: &'a str,
+    value: ZeroString,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 struct BatchResponse {
-    secrets: std::collections::HashMap<String, String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    errors: Option<std::collections::HashMap<String, String>>,
+    secrets: HashMap<String, ZeroString>,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    errors: HashMap<String, String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -61,11 +70,11 @@ fn authorized(request: &HttpRequest, expected: Option<&str>) -> bool {
 }
 
 fn json_response(writer: &mut impl Write, status: u16, payload: &impl Serialize) {
-    let body = serde_json::to_string(payload).unwrap_or_else(|e| {
-        eprintln!("kepr-eso-provider: json_response serialize failed: {e}");
-        r#"{"error":"encode failed"}"#.into()
-    });
-    if let Err(e) = write_response(writer, status, &body) {
+    let (status, body) = match serde_json::to_string(payload) {
+        Ok(body) => (status, ZeroString::from(body)),
+        Err(_) => (500, ZeroString::from(r#"{"error":"encode failed"}"#)),
+    };
+    if let Err(e) = write_response(writer, status, body.as_str()) {
         eprintln!("kepr-eso-provider: write_response failed: {e}");
     }
 }
@@ -77,25 +86,27 @@ fn json_response(writer: &mut impl Write, status: u16, payload: &impl Serialize)
 ///   GET /health            → health check
 ///   GET /v1/secrets/<NAME> → single secret
 ///   POST /v1/secrets       → batch (body: {"keys": [...]})
-///
-/// ESO SecretStore config:
 pub fn handle_connection(mut stream: TcpStream, auth_token: Option<&str>) {
     let req = match parse_request(&mut stream) {
         Ok(r) => r,
-        Err(e) => {
-            eprintln!("kepr-eso-provider: parse_request failed: {e}");
-            let body = serde_json::json!({"error": e}).to_string();
-            if let Err(we) = write_response(&mut stream, 400, &body) {
-                eprintln!("kepr-eso-provider: write 400 response failed: {we}");
-            }
+        Err(_) => {
+            json_response(
+                &mut ResponseWriter::new(&stream),
+                400,
+                &serde_json::json!({"error": "bad request"}),
+            );
             return;
         }
     };
 
     let protected = req.path == "/v1/secrets" || req.path.starts_with("/v1/secrets/");
-    if protected && !authorized(&req, auth_token) {
+    let authorized = !protected || authorized(&req, auth_token);
+    // Release header allocations before writing a response or contacting the daemon.
+    drop(req.headers);
+    drop(req.authorization.map(ZeroString::from));
+    if !authorized {
         json_response(
-            &mut stream,
+            &mut ResponseWriter::new(&stream),
             401,
             &serde_json::json!({"error": "unauthorized"}),
         );
@@ -104,83 +115,87 @@ pub fn handle_connection(mut stream: TcpStream, auth_token: Option<&str>) {
 
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/health") => {
-            json_response(&mut stream, 200, &serde_json::json!({"status": "ok"}));
+            json_response(
+                &mut ResponseWriter::new(&stream),
+                200,
+                &serde_json::json!({"status": "ok"}),
+            );
         }
-
         ("GET", path) if path.starts_with("/v1/secrets/") => {
             let name = path
                 .strip_prefix("/v1/secrets/")
                 .unwrap_or("")
                 .to_ascii_uppercase();
-            handle_get_secret(&mut stream, &name);
+            handle_get_secret(&stream, &name);
         }
-
-        ("POST", "/v1/secrets") => {
-            handle_batch_secrets(&mut stream, &req.body);
-        }
-
+        ("POST", "/v1/secrets") => handle_batch_secrets(&stream, &req.body),
         _ => {
-            json_response(&mut stream, 404, &serde_json::json!({"error": "not found"}));
+            json_response(
+                &mut ResponseWriter::new(&stream),
+                404,
+                &serde_json::json!({"error": "not found"}),
+            );
         }
     }
 }
 
-fn handle_get_secret(stream: &mut TcpStream, name: &str) {
-    if let Err(e) = validate_name(name) {
-        json_response(stream, 400, &serde_json::json!({"error": e}));
-        return;
+fn secret_from_response(name: &str, response: Response) -> Result<ZeroString, &'static str> {
+    match response {
+        Response::GetOk {
+            name: returned,
+            value,
+        } if returned == name => Ok(value),
+        Response::Err { .. } => Err("daemon refused secret request"),
+        _ => Err("unexpected daemon response"),
     }
+}
 
-    let req = kepr_core::protocol::Request::Get {
+fn fetch_secret(name: &str, until: Instant) -> Result<ZeroString, &'static str> {
+    if Instant::now() >= until {
+        return Err("daemon request deadline reached");
+    }
+    let req = Request::Get {
         name: name.into(),
         fido2_assertion: None,
     };
+    let response = send_request(&req, until).map_err(|e| {
+        eprintln!("kepr-eso-provider: daemon request failed: {e}");
+        "daemon unreachable"
+    })?;
+    secret_from_response(name, response)
+}
 
-    match send_request(&req) {
-        Ok(kepr_core::protocol::Response::GetOk { name: _, value }) => {
-            json_response(
-                stream,
-                200,
-                &SecretValue {
-                    name: name.into(),
-                    value: value.as_str().into(),
-                },
-            );
-        }
-        Ok(kepr_core::protocol::Response::Err { error }) => {
-            json_response(
-                stream,
-                500,
-                &serde_json::json!({"error": format!("daemon error: {error}")}),
-            );
-        }
-        Ok(other) => {
-            eprintln!("kepr-eso-provider: GET {name} unexpected response: {other:?}");
-            json_response(
-                stream,
-                500,
-                &serde_json::json!({"error": "unexpected daemon response"}),
-            );
-        }
-        Err(e) => {
-            eprintln!("kepr-eso-provider: send_request(GET {name}) transport error: {e}");
-            json_response(
-                stream,
-                500,
-                &serde_json::json!({"error": "daemon unreachable"}),
-            );
-        }
+fn handle_get_secret(stream: &TcpStream, name: &str) {
+    if let Err(e) = validate_name(name) {
+        json_response(
+            &mut ResponseWriter::new(stream),
+            400,
+            &serde_json::json!({"error": e}),
+        );
+        return;
+    }
+    match fetch_secret(name, Instant::now() + Duration::from_secs(TIMEOUT_SECS)) {
+        Ok(value) => json_response(
+            &mut ResponseWriter::new(stream),
+            200,
+            &SecretValue { name, value },
+        ),
+        Err(e) => json_response(
+            &mut ResponseWriter::new(stream),
+            500,
+            &serde_json::json!({"error": e}),
+        ),
     }
 }
 
-fn handle_batch_secrets(stream: &mut TcpStream, body: &[u8]) {
+fn handle_batch_secrets(stream: &TcpStream, body: &[u8]) {
     let batch_req: BatchRequest = match serde_json::from_slice(body) {
         Ok(r) => r,
-        Err(e) => {
+        Err(_) => {
             json_response(
-                stream,
+                &mut ResponseWriter::new(stream),
                 400,
-                &serde_json::json!({"error": format!("invalid body: {e}")}),
+                &serde_json::json!({"error": "invalid batch body"}),
             );
             return;
         }
@@ -188,7 +203,7 @@ fn handle_batch_secrets(stream: &mut TcpStream, body: &[u8]) {
 
     if batch_req.keys.len() > MAX_BATCH_KEYS {
         json_response(
-            stream,
+            &mut ResponseWriter::new(stream),
             400,
             &serde_json::json!({"error": format!(
                 "too many keys: {} > {MAX_BATCH_KEYS}", batch_req.keys.len()
@@ -197,45 +212,41 @@ fn handle_batch_secrets(stream: &mut TcpStream, body: &[u8]) {
         return;
     }
 
-    let mut secrets = std::collections::HashMap::with_capacity(batch_req.keys.len());
-    let mut errors = std::collections::HashMap::new();
+    let until = Instant::now() + Duration::from_secs(TIMEOUT_SECS);
+    let response = fetch_batch(batch_req, |name| fetch_secret(name, until));
+    json_response(&mut ResponseWriter::new(stream), 200, &response);
+}
 
-    for key in &batch_req.keys {
-        let name = key.to_ascii_uppercase();
-        if let Err(e) = validate_name(&name) {
-            eprintln!("kepr-eso-provider: batch skip invalid name '{name}': {e}");
-            errors.insert(name, format!("invalid name: {e}"));
+fn fetch_batch(
+    batch: BatchRequest,
+    mut fetch: impl FnMut(&str) -> Result<ZeroString, &'static str>,
+) -> BatchResponse {
+    let mut secrets = HashMap::with_capacity(batch.keys.len());
+    let mut errors = HashMap::new();
+    let mut remaining = MAX_BATCH_VALUE_BYTES;
+    for mut name in batch.keys {
+        name.make_ascii_uppercase();
+        if secrets.contains_key(&name) || errors.contains_key(&name) {
             continue;
         }
-        let req = kepr_core::protocol::Request::Get {
-            name: name.clone(),
-            fido2_assertion: None,
-        };
-        match send_request(&req) {
-            Ok(kepr_core::protocol::Response::GetOk { value, .. }) => {
-                secrets.insert(name, value.as_str().into());
+        if let Err(e) = validate_name(&name) {
+            errors.insert(name, e);
+            continue;
+        }
+        match fetch(&name) {
+            Ok(value) if value.len() <= remaining => {
+                remaining -= value.len();
+                secrets.insert(name, value);
             }
-            Ok(kepr_core::protocol::Response::Err { error }) => {
-                eprintln!("kepr-eso-provider: batch key '{name}' daemon error: {error}");
-                errors.insert(name, error);
-            }
-            Ok(other) => {
-                eprintln!("kepr-eso-provider: batch key '{name}' unexpected response: {other:?}");
-                errors.insert(name, "unexpected daemon response".into());
+            Ok(_) => {
+                errors.insert(name, "batch response limit reached".into());
             }
             Err(e) => {
-                eprintln!("kepr-eso-provider: batch key '{name}' transport error: {e}");
-                errors.insert(name, "daemon unreachable".into());
+                errors.insert(name, e.into());
             }
         }
     }
-
-    let errors = if errors.is_empty() {
-        None
-    } else {
-        Some(errors)
-    };
-    json_response(stream, 200, &BatchResponse { secrets, errors });
+    BatchResponse { secrets, errors }
 }
 
 #[cfg(test)]
@@ -262,7 +273,7 @@ mod tests {
     #[test]
     fn secret_value_serializes() {
         let r = SecretValue {
-            name: "MY_KEY".into(),
+            name: "MY_KEY",
             value: "my-value".into(),
         };
         let json = serde_json::to_string(&r).unwrap();
@@ -283,7 +294,7 @@ mod tests {
         secrets.insert("K2".into(), "v2".into());
         let r = BatchResponse {
             secrets,
-            errors: None,
+            errors: HashMap::new(),
         };
         let json = serde_json::to_string(&r).unwrap();
         assert!(json.contains(r#""K1":"v1""#));
@@ -298,10 +309,7 @@ mod tests {
         secrets.insert("K1".into(), "v1".into());
         let mut errors = std::collections::HashMap::new();
         errors.insert("K2".into(), "invalid name: bad chars".into());
-        let r = BatchResponse {
-            secrets,
-            errors: Some(errors),
-        };
+        let r = BatchResponse { secrets, errors };
         let json = serde_json::to_string(&r).unwrap();
         assert!(json.contains(r#""K1":"v1""#));
         assert!(json.contains(r#""errors""#));
@@ -340,14 +348,94 @@ mod tests {
         assert!(validate_name(&"X".repeat(129)).is_err());
     }
 
+    fn request(raw: &[u8], token: Option<&str>) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.write_all(raw).unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        handle_connection(listener.accept().unwrap().0, token);
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        response
+    }
+
     #[test]
     fn batch_request_rejects_too_many_keys() {
-        let keys: Vec<String> = (0..101).map(|i| format!("K{i}")).collect();
-        let body = serde_json::to_vec(&serde_json::json!({"keys": keys})).unwrap();
-        // Verify the request itself deserializes
-        let req: BatchRequest = serde_json::from_slice(&body).unwrap();
-        assert_eq!(req.keys.len(), 101);
-        assert!(req.keys.len() > MAX_BATCH_KEYS);
+        let keys: Vec<String> = (0..=MAX_BATCH_KEYS).map(|i| format!("K{i}")).collect();
+        let body = serde_json::json!({"keys": keys}).to_string();
+        let raw = format!(
+            "POST /v1/secrets HTTP/1.1\r\nAuthorization: Bearer synthetic\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let response = request(raw.as_bytes(), Some("synthetic"));
+        assert!(response.starts_with("HTTP/1.1 400"));
+        assert!(response.contains("too many keys"));
+    }
+
+    #[test]
+    fn credentials_require_unambiguous_auth_and_framing() {
+        let no_token = b"GET /v1/secrets/KEY HTTP/1.1\r\n\r\n";
+        assert!(request(no_token, Some("synthetic")).starts_with("HTTP/1.1 401"));
+        let token = b"GET /v1/secrets/KEY% HTTP/1.1\r\nAuthorization: Bearer synthetic\r\n\r\n";
+        assert!(request(token, Some("synthetic")).contains("invalid character"));
+        for headers in [
+            "Authorization: Bearer synthetic\r\nAuthorization: Bearer synthetic\r\n",
+            "Authorization : Bearer synthetic\r\n",
+            "Content-Length: 0\r\nContent-Length: 0\r\n",
+            "Transfer-Encoding: chunked\r\nContent-Length: 0\r\n",
+        ] {
+            let raw = format!("GET /v1/secrets/KEY HTTP/1.1\r\n{headers}\r\n");
+            let response = request(raw.as_bytes(), Some("synthetic"));
+            assert!(response.starts_with("HTTP/1.1 400"));
+            assert!(!response.contains("synthetic"));
+        }
+    }
+
+    #[test]
+    fn daemon_reply_must_match_the_requested_secret() {
+        let reply = |name: &str| Response::GetOk {
+            name: name.into(),
+            value: "synthetic-value".into(),
+        };
+        assert_eq!(
+            secret_from_response("MATCH", reply("MATCH"))
+                .unwrap()
+                .as_str(),
+            "synthetic-value"
+        );
+        assert_eq!(
+            secret_from_response("MATCH", reply("OTHER")).unwrap_err(),
+            "unexpected daemon response"
+        );
+        let refusal = Response::Err {
+            error: "synthetic-internal-details".into(),
+        };
+        assert_eq!(
+            secret_from_response("MATCH", refusal).unwrap_err(),
+            "daemon refused secret request"
+        );
+    }
+
+    #[test]
+    fn batch_deduplicates_names_and_reports_values_over_its_budget() {
+        let batch = BatchRequest {
+            keys: ["first", "FIRST", "second", "zero"]
+                .map(String::from)
+                .into(),
+        };
+        let mut calls = Vec::new();
+        let reply = fetch_batch(batch, |name| {
+            calls.push(name.to_string());
+            Ok(match name {
+                "FIRST" => "a".repeat(MAX_BATCH_VALUE_BYTES).into(),
+                "SECOND" => "b".into(),
+                _ => "".into(),
+            })
+        });
+        assert_eq!(calls, ["FIRST", "SECOND", "ZERO"]);
+        assert_eq!(reply.secrets["FIRST"].len(), MAX_BATCH_VALUE_BYTES);
+        assert!(reply.secrets["ZERO"].is_empty());
+        assert_eq!(reply.errors["SECOND"], "batch response limit reached");
     }
 
     // ── HTTP protocol tests ──────────────────────────────────────────
@@ -425,6 +513,7 @@ mod tests {
         let resp = String::from_utf8(buf).unwrap();
         assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(resp.contains("Content-Length: 15\r\n"));
+        assert!(resp.contains("Cache-Control: no-store\r\n"));
         assert!(resp.ends_with("\r\n\r\n{\"status\":\"ok\"}"));
     }
 
@@ -578,5 +667,7 @@ mod tests {
         assert!(resp.contains(r#"{"key":"val"}"#));
         assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(resp.contains("Content-Type: application/json"));
+        assert!(resp.contains("Cache-Control: no-store"));
+        assert!(resp.contains("X-Content-Type-Options: nosniff"));
     }
 }

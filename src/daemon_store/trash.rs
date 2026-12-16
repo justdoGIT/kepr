@@ -78,7 +78,17 @@ pub fn handle_rm(uid: u32, username: &str, name: &str) -> Response {
     rm(uid, username, name, days())
 }
 
+/// The helper checked the login under its stripe. A failed second read
+/// during the trash move must never trigger a hard delete.
+pub(super) fn erase_observed(uid: u32, username: &str, name: &str) -> Response {
+    remove(uid, username, name, days(), false)
+}
+
 fn rm(uid: u32, username: &str, name: &str, days: u64) -> Response {
+    remove(uid, username, name, days, true)
+}
+
+fn remove(uid: u32, username: &str, name: &str, days: u64, force_unreadable: bool) -> Response {
     if days == 0 || validate_name(name).is_err() {
         return handle_delete(uid, username, name);
     }
@@ -91,7 +101,12 @@ fn rm(uid: u32, username: &str, name: &str, days: u64) -> Response {
             log("trash", uid, username, Some(&upper), &Ok(()));
             Response::DeleteOk { name: upper }
         }
-        Ok(None) => handle_delete(uid, username, &upper),
+        Ok(None) if force_unreadable => handle_delete(uid, username, &upper),
+        Ok(None) => {
+            let error = crypto::SANITIZED_LOOKUP_ERROR;
+            log("trash", uid, username, Some(&upper), &Err(error.into()));
+            Response::fail(error)
+        }
         Err(e) => {
             log("trash", uid, username, Some(&upper), &Err(e.clone()));
             Response::fail(e)

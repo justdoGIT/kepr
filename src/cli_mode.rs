@@ -24,7 +24,7 @@ pub struct CliMode {
 
 static CLI_MODE: OnceLock<CliMode> = OnceLock::new();
 
-fn option_name(token: &str) -> &str {
+pub(crate) fn option_name(token: &str) -> &str {
     if token == "--" {
         token
     } else {
@@ -32,7 +32,7 @@ fn option_name(token: &str) -> &str {
     }
 }
 
-fn command_needs_name(command: &str) -> bool {
+pub(crate) fn command_needs_name(command: &str) -> bool {
     matches!(
         command,
         "set"

@@ -9,6 +9,7 @@ use crate::spawn::{lookup, run_helper, User};
 
 const PAM_IGNORE: c_int = 25;
 const PAM_SUCCESS: c_int = 0;
+const PAM_USER: c_int = 2;
 const PAM_AUTHTOK: c_int = 6;
 const PAM_OLDAUTHTOK: c_int = 7;
 const PAM_TEXT_INFO: c_int = 4;
@@ -16,7 +17,6 @@ const DATA: &CStr = c"pam_kepr_stash";
 
 extern "C" {
     fn pam_get_item(pamh: *const c_void, item: c_int, out: *mut *const c_void) -> c_int;
-    fn pam_get_user(pamh: *mut c_void, user: *mut *const c_char, prompt: *const c_char) -> c_int;
     fn pam_set_data(
         pamh: *mut c_void,
         name: *const c_char,
@@ -78,41 +78,43 @@ extern "C" fn drop_stash(_pamh: *mut c_void, data: *mut c_void, _status: c_int) 
     }
 }
 
-/// A PAM item that holds a password, copied into memory that wipes itself.
-fn item(pamh: *mut c_void, which: c_int) -> Option<Secret> {
+/// Read an existing PAM item without starting a conversation.
+fn string_item<T>(pamh: *mut c_void, which: c_int, use_item: impl FnOnce(&CStr) -> T) -> Option<T> {
     let mut p: *const c_void = std::ptr::null();
     // SAFETY: pamh is the live handle PAM passed in; `p` receives a borrowed pointer.
     let rc = unsafe { pam_get_item(pamh, which, &mut p) };
     if rc != PAM_SUCCESS || p.is_null() {
         return None;
     }
-    // SAFETY: PAM items of these kinds are NUL-terminated strings owned by the handle.
-    let bytes = unsafe { CStr::from_ptr(p as *const c_char) }.to_bytes();
-    (!bytes.is_empty()).then(|| Secret::new(bytes))
+    // SAFETY: callers use only the string items PAM_USER, PAM_AUTHTOK and PAM_OLDAUTHTOK.
+    let value = unsafe { CStr::from_ptr(p as *const c_char) };
+    (!value.is_empty()).then(|| use_item(value))
 }
 
-fn user_name(pamh: *mut c_void) -> Option<CString> {
-    let mut u: *const c_char = std::ptr::null();
-    // SAFETY: pamh is live; `u` receives a borrowed string.
-    if unsafe { pam_get_user(pamh, &mut u, std::ptr::null()) } != PAM_SUCCESS || u.is_null() {
-        return None;
-    }
-    // SAFETY: NUL-terminated, owned by the handle.
-    Some(unsafe { CStr::from_ptr(u) }.to_owned())
+fn token<T>(pamh: *mut c_void, which: c_int, use_token: impl FnOnce(&[u8]) -> T) -> Option<T> {
+    string_item(pamh, which, |value| {
+        let bytes = value.to_bytes();
+        (bytes.len() <= logic::MAX_PASSWORD).then(|| use_token(bytes))
+    })?
 }
 
-fn stash<'a>(pamh: *mut c_void) -> Option<&'a mut Stash> {
+fn with_stash<T>(pamh: *mut c_void, use_stash: impl FnOnce(&mut Stash) -> T) -> Option<T> {
     let mut p: *const c_void = std::ptr::null();
-    // SAFETY: as in item(); the data was set by store() as a Box<Stash>.
+    // SAFETY: the data was set by store() as a Box<Stash>.
     let rc = unsafe { pam_get_data(pamh, DATA.as_ptr(), &mut p) };
     if rc != PAM_SUCCESS || p.is_null() {
         return None;
     }
     // SAFETY: only this module's PAM calls for one handle touch it, one at a time.
-    Some(unsafe { &mut *(p as *mut Stash) })
+    Some(use_stash(unsafe { &mut *(p as *mut Stash) }))
 }
 
-fn store(pamh: *mut c_void, s: Stash) {
+fn clear_stash(pamh: *mut c_void) {
+    // SAFETY: replacing existing data invokes its cleanup callback synchronously.
+    unsafe { pam_set_data(pamh, DATA.as_ptr(), std::ptr::null_mut(), None) };
+}
+
+fn store(pamh: *mut c_void, s: Stash) -> bool {
     let raw = Box::into_raw(Box::new(s));
     // SAFETY: ownership of the box passes to PAM, which calls `drop_stash` once.
     let rc = unsafe { pam_set_data(pamh, DATA.as_ptr(), raw as *mut c_void, Some(drop_stash)) };
@@ -120,6 +122,7 @@ fn store(pamh: *mut c_void, s: Stash) {
         // SAFETY: PAM did not take it, so we still own the box.
         drop(unsafe { Box::from_raw(raw) });
     }
+    rc == PAM_SUCCESS
 }
 
 struct Ctx {
@@ -129,14 +132,13 @@ struct Ctx {
 }
 
 /// Options, the PAM user and a trusted `kepr`, or why not.
-fn context(pamh: *mut c_void, argc: c_int, argv: *const *const c_char) -> Option<Ctx> {
-    let opts = logic::parse_opts(&args(argc, argv));
-    let user = lookup(user_name(pamh)?)?;
+fn context(pamh: *mut c_void, opts: Opts) -> Option<Ctx> {
+    let user = lookup(string_item(pamh, PAM_USER, CStr::to_owned)?)?;
     if !logic::applies_to(user.uid) {
         return None;
     }
-    let Some(kepr) = logic::pick_kepr(&opts.kepr).cloned() else {
-        log("no trusted kepr binary (root-owned, not group/other writable); not running it");
+    let Some(kepr) = logic::pick_kepr(&opts.kepr) else {
+        log("no trusted kepr executable path; not running it");
         return None;
     };
     Some(Ctx { opts, user, kepr })
@@ -144,23 +146,22 @@ fn context(pamh: *mut c_void, argc: c_int, argv: *const *const c_char) -> Option
 
 /// Hand the remembered password to `kepr pam-unlock`, once per login.
 fn unlock(pamh: *mut c_void, flags: c_int, ctx: &Ctx) {
-    let Some(st) = stash(pamh) else {
+    let Some(input) = with_stash(pamh, |st| st.take_input_for(ctx.user.name.as_bytes())) else {
         if ctx.opts.debug {
             log("no password in this PAM stack; not unlocking");
         }
-        if ctx.opts.hint {
+        if ctx.opts.hint && flags & logic::PAM_SILENT == 0 {
             hint(pamh, flags, ctx);
         }
         return;
     };
-    let Some(input) = st.input_for(ctx.user.name.as_bytes()) else {
+    let Some(input) = input else {
         if ctx.opts.debug {
             log("nothing to hand over for this session (another user, or already sent)");
         }
         return;
     };
-    st.mark_sent();
-    match run_helper(&ctx.user, &ctx.kepr, &["pam-unlock"], &input, false) {
+    match run_helper(&ctx.user, &ctx.kepr, &["pam-unlock"], input, false) {
         Ok(_) if ctx.opts.debug => log("handed the login password to kepr pam-unlock"),
         Ok(_) => {}
         Err(e) => log(&format!("could not run kepr pam-unlock: {e}")),
@@ -174,7 +175,7 @@ fn hint(pamh: *mut c_void, flags: c_int, ctx: &Ctx) {
         &ctx.user,
         &ctx.kepr,
         &["pam-unlock", "--hint"],
-        &nothing,
+        nothing,
         true,
     )
     .ok()
@@ -191,11 +192,20 @@ pub extern "C" fn pam_sm_authenticate(
     argc: c_int,
     argv: *const *const c_char,
 ) -> c_int {
-    // The token and the user it was checked for, kept until the session.
-    if let (Some(tok), Some(user)) = (item(pamh, PAM_AUTHTOK), user_name(pamh)) {
-        store(pamh, Stash::new(user.as_bytes(), tok.as_bytes()));
-        if logic::parse_opts(&args(argc, argv)).early == Early::Auth {
-            if let Some(ctx) = context(pamh, argc, argv) {
+    // A retry on this handle must never use the previous authentication's token.
+    clear_stash(pamh);
+    let Some(st) = string_item(pamh, PAM_USER, |user| {
+        token(pamh, PAM_AUTHTOK, |bytes| {
+            Stash::new(user.to_bytes(), bytes)
+        })
+    })
+    .flatten() else {
+        return PAM_IGNORE;
+    };
+    if store(pamh, st) {
+        let opts = logic::parse_opts(&args(argc, argv));
+        if opts.early == Early::Auth {
+            if let Some(ctx) = context(pamh, opts) {
                 unlock(pamh, flags, &ctx);
             }
         }
@@ -210,12 +220,14 @@ pub extern "C" fn pam_sm_setcred(
     argc: c_int,
     argv: *const *const c_char,
 ) -> c_int {
-    // Applications call this only after a successful authentication.
-    if logic::credentials_established(flags)
-        && logic::parse_opts(&args(argc, argv)).early != Early::No
-    {
-        if let Some(ctx) = context(pamh, argc, argv) {
-            unlock(pamh, flags, &ctx);
+    if flags & logic::PAM_DELETE_CRED != 0 {
+        clear_stash(pamh);
+    } else if logic::credentials_established(flags) {
+        let opts = logic::parse_opts(&args(argc, argv));
+        if opts.early != Early::No {
+            if let Some(ctx) = context(pamh, opts) {
+                unlock(pamh, flags, &ctx);
+            }
         }
     }
     PAM_IGNORE
@@ -238,7 +250,7 @@ pub extern "C" fn pam_sm_open_session(
     argc: c_int,
     argv: *const *const c_char,
 ) -> c_int {
-    if let Some(ctx) = context(pamh, argc, argv) {
+    if let Some(ctx) = context(pamh, logic::parse_opts(&args(argc, argv))) {
         unlock(pamh, flags, &ctx);
     }
     PAM_IGNORE
@@ -246,17 +258,18 @@ pub extern "C" fn pam_sm_open_session(
 
 #[no_mangle]
 pub extern "C" fn pam_sm_close_session(
-    _pamh: *mut c_void,
+    pamh: *mut c_void,
     _flags: c_int,
     _argc: c_int,
     _argv: *const *const c_char,
 ) -> c_int {
+    clear_stash(pamh);
     PAM_IGNORE
 }
 
 /// The login password was changed (`passwd`, or an expired password at
-/// login): move the store passphrase along. Place after the module that
-/// updates the password; it only runs when that one succeeded.
+/// login): move the store passphrase along. The PAM stack must reach this
+/// hook only after the password update succeeds.
 #[no_mangle]
 pub extern "C" fn pam_sm_chauthtok(
     pamh: *mut c_void,
@@ -267,17 +280,34 @@ pub extern "C" fn pam_sm_chauthtok(
     if !logic::is_update(flags) {
         return PAM_IGNORE;
     }
-    let (Some(old), Some(new)) = (item(pamh, PAM_OLDAUTHTOK), item(pamh, PAM_AUTHTOK)) else {
+    let (Some(old), Some(new)) = (
+        token(pamh, PAM_OLDAUTHTOK, Secret::new),
+        token(pamh, PAM_AUTHTOK, Secret::new),
+    ) else {
         return PAM_IGNORE; // root changing someone else's password knows no old one
     };
-    let Some(ctx) = context(pamh, argc, argv) else {
+    let Some(ctx) = context(pamh, logic::parse_opts(&args(argc, argv))) else {
         return PAM_IGNORE;
     };
     let input = Secret::pair(old.as_bytes(), new.as_bytes());
-    let reply = run_helper(&ctx.user, &ctx.kepr, &["pam-passwd"], &input, true)
-        .ok()
-        .and_then(|o| logic::parse_reply(&o));
+    let reply = match run_helper(&ctx.user, &ctx.kepr, &["pam-passwd"], input, true) {
+        Ok(out) => logic::parse_reply(&out),
+        Err(e) => {
+            log(&format!("could not run kepr pam-passwd: {e}"));
+            None
+        }
+    };
     let code = reply.as_ref().map(|r| r.0);
+    let user = ctx.user.name.as_bytes();
+    let passwords = (old.as_bytes(), new.as_bytes());
+    if with_stash(pamh, |st| st.changed(user, code, passwords)).is_none() {
+        // An expired password changed at login: nothing was stashed yet.
+        let mut st = Stash::new(user, b"");
+        st.changed(user, code, passwords);
+        store(pamh, st);
+    }
+    drop(old);
+    drop(new);
     if ctx.opts.debug {
         log(&format!("kepr pam-passwd answered {code:?}"));
     }
@@ -287,24 +317,14 @@ pub extern "C" fn pam_sm_chauthtok(
         info(
             pamh,
             flags,
-            "kepr: it is not running, so its passphrase is unchanged; the next login moves it",
+            "kepr: the daemon is unavailable; if the store still uses the old password, run `kepr passwd`",
         );
-    }
-    if let Some(st) = stash(pamh) {
-        st.changed(
-            ctx.user.name.as_bytes(),
-            code,
-            (old.as_bytes(), new.as_bytes()),
+    } else if code.is_none() {
+        info(
+            pamh,
+            flags,
+            "kepr: could not confirm the passphrase change; if the store still uses the old password, run `kepr passwd`",
         );
-    } else {
-        // An expired password changed at login: nothing was stashed yet.
-        let mut st = Stash::new(ctx.user.name.as_bytes(), old.as_bytes());
-        st.changed(
-            ctx.user.name.as_bytes(),
-            code,
-            (old.as_bytes(), new.as_bytes()),
-        );
-        store(pamh, st);
     }
     PAM_IGNORE
 }

@@ -7,7 +7,7 @@
 // every user's (it is the machine's SIEM feed). Entries are op / name /
 // uid / user / result / time: the chain never holds a value.
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 
 use kepr_core::protocol::Response;
 use kepr_core::protocol_policy::{AuditRecord, PolicyResponse};
@@ -20,10 +20,10 @@ const PAGE_MAX: usize = 200;
 const PAGE_BYTES: usize = 40 * 1024;
 
 pub fn read_chain() -> Vec<ChainEntry> {
-    let Ok(f) = std::fs::File::open(crate::audit_chain_path()) else {
+    let Ok((file, end)) = crate::audit::snapshot(&crate::audit_chain_path()) else {
         return Vec::new();
     };
-    BufReader::new(f)
+    BufReader::new(file.take(end))
         .lines()
         .map_while(Result::ok)
         .filter_map(|l| serde_json::from_str(&l).ok())
@@ -41,12 +41,10 @@ pub fn entries_after(
     after: &str,
     block: u64,
 ) -> Option<(ChainEntry, Vec<ChainEntry>)> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut f = std::fs::File::open(path).ok()?;
-    let mut pos = f.metadata().ok()?.len();
+    use std::io::{Seek, SeekFrom};
+    let (mut f, mut pos) = crate::audit::snapshot(path).ok()?;
     let mut carry: Vec<u8> = Vec::new(); // the start of a line cut by the block edge
     let mut newer: Vec<ChainEntry> = Vec::new(); // newest first
-    let needle = after.as_bytes();
     while pos > 0 {
         let start = pos.saturating_sub(block.max(1));
         let mut data = vec![0u8; (pos - start) as usize];
@@ -65,7 +63,7 @@ pub fn entries_after(
             let Ok(e) = serde_json::from_slice::<ChainEntry>(line) else {
                 continue;
             };
-            if line.windows(needle.len()).any(|w| w == needle) && e.hash == after {
+            if e.hash == after {
                 newer.reverse();
                 return Some((e, newer));
             }
@@ -240,6 +238,7 @@ mod tests {
         write_log(&p, 10);
         assert!(entries_after(&p, "nope", 64).is_none());
         assert!(entries_after(&d.path().join("missing"), "h1", 64).is_none());
+        assert!(entries_after(&p, "", 64).is_none());
         let mut text = std::fs::read_to_string(&p).unwrap();
         text.push_str("{\"seq\":10,\"timest");
         std::fs::write(&p, text).unwrap();

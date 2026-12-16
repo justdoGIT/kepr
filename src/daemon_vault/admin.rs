@@ -22,11 +22,11 @@ impl ImageBackend {
     pub fn create(&self, size_mib: u32) -> Result<(), String> {
         let mut st = self.lock();
         let kek = self.key(&mut st)?;
-        if self.path().exists() {
+        if self.image_present()? {
             return Err("a vault image already exists".into());
         }
         let img = self.create_image(size_mib, &kek)?;
-        self.record_epoch(&img);
+        self.record_epoch(&img)?;
         *st = Some(Open { img, index: None });
         Ok(())
     }
@@ -37,7 +37,7 @@ impl ImageBackend {
     pub fn check(&self) -> Result<Option<(usize, usize)>, String> {
         let mut st = self.lock();
         let kek = self.key(&mut st)?;
-        if !self.path().exists() {
+        if !self.image_present()? {
             return Ok(None);
         }
         // A fresh open, so the header on disk is what gets checked.

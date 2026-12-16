@@ -21,6 +21,7 @@ mod cli_agent_egress;
 mod cli_agent_install;
 mod cli_agent_kube;
 mod cli_agent_omp;
+mod cli_agent_omp_config;
 mod cli_agent_plugin;
 mod cli_agent_run;
 mod cli_agent_sandbox;
@@ -41,7 +42,6 @@ mod cli_fido2;
 mod cli_health;
 mod cli_help;
 mod cli_history;
-mod cli_hook;
 mod cli_import;
 mod cli_import_parse;
 mod cli_inject;
@@ -56,6 +56,8 @@ mod cli_more;
 mod cli_privacy;
 mod cli_record;
 mod cli_recovery;
+mod cli_repo_guard;
+mod cli_repo_policy;
 mod cli_rotate;
 mod cli_sandbox_auth;
 mod cli_sandbox_bus; // T13.28
@@ -76,6 +78,10 @@ mod cli_ui;
 mod cli_usage;
 mod cli_workspace;
 mod client;
+mod helper_client;
+mod helper_docker;
+mod helper_git;
+mod helper_store;
 mod sync;
 mod sync_aws_sm;
 mod sync_gcp_sm;
@@ -128,21 +134,25 @@ fn main() {
     cli_session::profile::apply(); // T11.16: --profile / KEPR_PROFILE
     let raw: Vec<String> = std::env::args().collect();
     if let Some(pos) = raw.iter().skip(1).position(|a| !a.starts_with("--")) {
-        // Harness hooks speak exit codes, not Responses.
-        if raw[pos + 1] == "hook" {
-            std::process::exit(cli_hook::cmd_hook(&raw[pos + 2..]));
-        }
         let verb = raw[pos + 1].as_str();
-        if cli_extra::VERBS.contains(&verb) || cli_more::is_verb(verb) {
+        let tail = &raw[pos + 2..];
+        if matches!(tail, [flag] if matches!(flag.as_str(), "help" | "--help" | "-h")) {
+            if let Some(usage) = cli_help::area_help_text(verb) {
+                println!("{usage}");
+                return;
+            }
+        }
+        let more = cli_more::is_verb(verb);
+        if (more || cli_extra::VERBS.contains(&verb))
+            && !(verb == "audit" && cli_args::unanchored_audit_verify(tail))
+        {
             cli_mode::init_from_argv(&raw);
-            let resp = if cli_more::is_verb(verb) {
-                cli_more::dispatch(verb, &raw[pos + 2..])
+            let resp = if more {
+                cli_more::dispatch(verb, tail)
             } else {
-                cli_extra::dispatch(verb, &raw[pos + 2..])
+                cli_extra::dispatch(verb, tail)
             };
-            // `init_from_argv` takes `--json` anywhere on the line, and the
-            // handlers skip their human output in JSON mode: print it here
-            // whatever its position (recovery shares, share envelopes).
+            // Use the output mode selected by the original argv.
             if json_mode() {
                 print_json(&resp);
             } else if let Response::Err { error } = &resp {
@@ -152,7 +162,7 @@ fn main() {
         }
     }
 
-    let args = match parse_args() {
+    let args = match parse_args(&raw) {
         Ok(a) => a,
         Err(e) => {
             if json_mode() {
