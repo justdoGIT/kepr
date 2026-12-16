@@ -3,23 +3,11 @@ name: Security
 on:
   push:
     branches: [main]
-  # Pull requests run these checks only when they can change the result: the
-  # dependency manifests, the deny policy, the docs lockfile or any workflow.
-  # Pushes to main and the weekly schedule scan everything, so a new advisory
-  # is still caught within a week.
+  # Run on every pull request: branch protection requires the `cargo audit`
+  # and `cargo deny` checks, so a path filter would leave PRs touching other
+  # files (SDKs, docs, workflows) permanently blocked by missing contexts.
   pull_request:
     branches: [main]
-    paths:
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "crates/*/Cargo.toml"
-      - "crates/*/Cargo.lock"
-      - "crates/*/fuzz/Cargo.toml"
-      - "crates/*/fuzz/Cargo.lock"
-      - "deny.toml"
-      - "docs/package.json"
-      - "docs/package-lock.json"
-      - ".github/workflows/**"
   schedule:
     # Monday 06:00 UTC weekly scan
     - cron: "0 6 * * 1"
