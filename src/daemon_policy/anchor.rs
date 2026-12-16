@@ -6,53 +6,54 @@
 // does not; an old anchor does: the new chain either is shorter than the
 // anchor's `seq` or holds another hash there.
 
+use std::collections::HashMap;
+use std::path::Path;
+
 use kepr_core::protocol::Response;
 use kepr_core::protocol_policy::{AnchorPoint, PolicyResponse};
 
 use crate::audit::{self, AuditEvent, AuditResult};
-use crate::audit_chain::{AuditChain, ChainEntry};
+use crate::audit_verify;
 
 /// Most anchors in one request (the frame limit allows about 700).
 const MAX_ANCHORS: usize = 500;
 
-/// Every anchor matches the entry at its `seq`. Entries are contiguous
-/// from seq 1 (`AuditChain::verify` enforces that before this runs).
-pub fn check(entries: &[ChainEntry], anchors: &[AnchorPoint]) -> Result<usize, String> {
+/// Walk one committed snapshot and retain only the requested hashes.
+fn check(path: &Path, anchors: &[AnchorPoint]) -> Result<usize, String> {
+    let mut hashes: HashMap<_, _> = anchors.iter().map(|a| (a.seq, None)).collect();
+    let report = audit_verify::visit(path, |entry| {
+        if let Some(hash) = hashes.get_mut(&entry.seq) {
+            *hash = Some(entry.hash);
+        }
+    })?;
     for a in anchors {
-        let at = a
-            .seq
-            .checked_sub(1)
-            .and_then(|i| entries.get(usize::try_from(i).ok()?))
-            .ok_or_else(|| {
-                format!(
-                    "the log has {} entries but an anchor was published at {}: the log was truncated or replaced",
-                    entries.len(),
-                    a.seq
-                )
-            })?;
-        if !kepr_core::http_lite::ct_eq(at.hash.as_bytes(), a.hash.as_bytes()) {
+        let at = hashes[&a.seq].as_ref().ok_or_else(|| {
+            format!(
+                "the log has {} entries but an anchor was published at {}: the log was truncated or replaced",
+                report.entries, a.seq
+            )
+        })?;
+        if !kepr_core::http_lite::ct_eq(at.as_bytes(), a.hash.as_bytes()) {
             return Err(format!(
                 "entry {} differs from its published anchor: the log was rewritten",
                 a.seq
             ));
         }
     }
-    Ok(anchors.len())
+    Ok(report.entries)
 }
 
 pub fn handle_check(uid: u32, username: &str, anchors: &[AnchorPoint]) -> Response {
-    let result = (|| {
-        if anchors.is_empty() || anchors.len() > MAX_ANCHORS {
-            return Err(format!("send between 1 and {MAX_ANCHORS} anchors"));
-        }
-        let path = crate::audit_chain_path();
-        let report = AuditChain::verify(&path)?;
-        let n = check(&super::events::read_chain(), anchors)?;
-        Ok(format!(
-            "chain intact ({} entries); {n} anchor(s) match",
-            report.entries
-        ))
-    })();
+    let result = if anchors.is_empty() || anchors.len() > MAX_ANCHORS {
+        Err(format!("send between 1 and {MAX_ANCHORS} anchors"))
+    } else {
+        check(&crate::audit_chain_path(), anchors).map(|entries| {
+            format!(
+                "chain intact ({entries} entries); {} anchor(s) match",
+                anchors.len()
+            )
+        })
+    };
     audit::log(&AuditEvent {
         op: "audit_anchor_check",
         name: None,
@@ -73,18 +74,22 @@ pub fn handle_check(uid: u32, username: &str, anchors: &[AnchorPoint]) -> Respon
 mod tests {
     use super::*;
 
-    fn entry(seq: u64, hash: &str) -> ChainEntry {
-        ChainEntry {
-            seq,
-            timestamp_unix: 1,
-            op: "get".into(),
-            name: None,
-            uid: 1,
-            username: "u".into(),
-            result: "ok".into(),
-            prev_hash: String::new(),
-            hash: hash.into(),
+    fn log(n: u64) -> (tempfile::TempDir, std::path::PathBuf, Vec<AnchorPoint>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.log");
+        let chain = crate::audit_chain::AuditChain::open(path.clone()).unwrap();
+        let mut anchors = Vec::new();
+        for _ in 0..n {
+            chain.append("get", Some("A"), 1, "u", "ok").unwrap();
         }
+        audit_verify::visit(&path, |e| {
+            anchors.push(AnchorPoint {
+                seq: e.seq,
+                hash: e.hash,
+            })
+        })
+        .unwrap();
+        (dir, path, anchors)
     }
 
     fn anchor(seq: u64, hash: &str) -> AnchorPoint {
@@ -96,26 +101,27 @@ mod tests {
 
     #[test]
     fn an_intact_log_matches_its_anchors() {
-        let log = [entry(1, "a"), entry(2, "b"), entry(3, "c")];
-        assert_eq!(check(&log, &[anchor(2, "b"), anchor(3, "c")]), Ok(2));
+        let (_dir, path, anchors) = log(3);
+        assert_eq!(check(&path, &anchors[1..]), Ok(3));
     }
 
     #[test]
     fn a_truncated_log_fails() {
-        let log = [entry(1, "a"), entry(2, "b")];
-        let e = check(&log, &[anchor(3, "c")]).unwrap_err();
+        let (_dir, path, _) = log(2);
+        let e = check(&path, &[anchor(3, "c")]).unwrap_err();
         assert!(e.contains("truncated or replaced"), "{e}");
     }
 
     #[test]
     fn a_rewritten_log_fails() {
-        let log = [entry(1, "x"), entry(2, "y"), entry(3, "z")];
-        let e = check(&log, &[anchor(2, "b")]).unwrap_err();
+        let (_dir, path, _) = log(3);
+        let e = check(&path, &[anchor(2, "b")]).unwrap_err();
         assert!(e.contains("rewritten"), "{e}");
     }
 
     #[test]
     fn seq_zero_is_not_an_anchor() {
-        assert!(check(&[entry(1, "a")], &[anchor(0, "a")]).is_err());
+        let (_dir, path, _) = log(1);
+        assert!(check(&path, &[anchor(0, "a")]).is_err());
     }
 }

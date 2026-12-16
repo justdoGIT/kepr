@@ -28,7 +28,7 @@ const DEFAULT_TTL: u64 = 24 * 3600;
 const MAX_CONNECTIONS: usize = 64;
 /// The whole request must arrive within this, however slowly it is sent.
 const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
-const IO_TIMEOUT: Duration = Duration::from_secs(10);
+const RESPONSE_DEADLINE: Duration = Duration::from_secs(10);
 
 pub struct Relay {
     store: Mutex<Store>,
@@ -62,6 +62,13 @@ impl Relay {
 
     /// Route one parsed request from `ip`.
     pub fn handle(&self, req: http::Request, ip: IpAddr, now: u64) -> Reply {
+        let head_only = req.method == "HEAD";
+        let mut reply = self.route(req, ip, now);
+        reply.2 &= !head_only;
+        reply
+    }
+
+    fn route(&self, req: http::Request, ip: IpAddr, now: u64) -> Reply {
         if !self
             .rate
             .lock()
@@ -82,7 +89,7 @@ impl Relay {
         };
         match req.method.as_str() {
             "PUT" => {
-                let ttl = req.ttl.unwrap_or(DEFAULT_TTL);
+                let ttl = req.ttl.unwrap_or(DEFAULT_TTL.min(self.limits.max_ttl));
                 match s.put(id, req.body, ttl, now, &self.limits) {
                     Put::Stored => text(201, "stored"),
                     Put::Exists => text(409, "this id is taken"),
@@ -110,8 +117,6 @@ impl Relay {
             Ok(a) => a.ip(),
             Err(_) => return,
         };
-        let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
-        let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
         let reply = match http::read_request(
             http::Deadline::new(&stream, REQUEST_DEADLINE),
             self.limits.max_blob,
@@ -119,28 +124,48 @@ impl Relay {
             Ok(req) => self.handle(req, ip, now()),
             Err((status, msg)) => text(status, msg),
         };
-        http::respond(&stream, reply.0, &reply.1, !reply.2);
+        http::respond(
+            http::Deadline::new(&stream, RESPONSE_DEADLINE),
+            reply.0,
+            &reply.1,
+            !reply.2,
+        );
+    }
+}
+
+struct ConnectionSlot(Arc<Relay>);
+
+impl Drop for ConnectionSlot {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
 /// Serve forever: one thread per connection, at most 64 at a time.
 pub fn serve(listener: TcpListener, relay: Arc<Relay>) {
-    for stream in listener.incoming().flatten() {
+    for incoming in listener.incoming() {
+        let stream = match incoming {
+            Ok(stream) => stream,
+            Err(e) => {
+                eprintln!("kepr-relay: accept error: {e}");
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+        };
         if relay.active.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
             relay.active.fetch_sub(1, Ordering::SeqCst);
-            http::respond(&stream, 503, b"busy", false);
+            if stream.set_nonblocking(true).is_ok() {
+                http::respond(&stream, 503, b"", false);
+            }
             continue;
         }
-        let r = Arc::clone(&relay);
-        let spawned = std::thread::Builder::new()
+        let slot = ConnectionSlot(Arc::clone(&relay));
+        let _ = std::thread::Builder::new()
             .name("kepr-relay-conn".into())
             .spawn(move || {
-                r.connection(stream);
-                r.active.fetch_sub(1, Ordering::SeqCst);
+                let guard = slot;
+                guard.0.connection(stream);
             });
-        if spawned.is_err() {
-            relay.active.fetch_sub(1, Ordering::SeqCst);
-        }
     }
 }
 
@@ -163,6 +188,7 @@ mod tests {
 
     fn call(addr: std::net::SocketAddr, raw: &[u8]) -> String {
         let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         s.write_all(raw).unwrap();
         let mut out = String::new();
         s.read_to_string(&mut out).unwrap();
@@ -178,13 +204,56 @@ mod tests {
         );
         assert!(call(addr, put.as_bytes()).starts_with("HTTP/1.1 201"));
         let head = format!("HEAD /b/{id} HTTP/1.1\r\n\r\n");
-        assert!(call(addr, head.as_bytes()).starts_with("HTTP/1.1 200"));
+        let present = call(addr, head.as_bytes());
+        assert!(present.starts_with("HTTP/1.1 200") && present.ends_with("\r\n\r\n"));
+        assert!(!present.contains("Content-Length:"));
         let get = format!("GET /b/{id} HTTP/1.1\r\n\r\n");
-        let first = call(addr, get.as_bytes());
-        assert!(first.starts_with("HTTP/1.1 200") && first.ends_with("\r\n\r\nblob"));
-        assert!(call(addr, get.as_bytes()).starts_with("HTTP/1.1 410"));
+        let mut replies = std::thread::scope(|scope| {
+            let first = scope.spawn(|| call(addr, get.as_bytes()));
+            let second = scope.spawn(|| call(addr, get.as_bytes()));
+            [first.join().unwrap(), second.join().unwrap()]
+        });
+        replies.sort_unstable();
+        assert!(replies[0].starts_with("HTTP/1.1 200") && replies[0].ends_with("\r\n\r\nblob"));
+        assert!(replies[1].starts_with("HTTP/1.1 410"));
         assert!(call(addr, head.as_bytes()).starts_with("HTTP/1.1 410"));
         assert!(call(addr, b"GET /etc/passwd HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 404"));
+    }
+
+    #[test]
+    fn head_errors_never_send_a_body() {
+        let relay = Relay::new(Limits::default(), 1);
+        let ip = "192.0.2.1".parse().unwrap();
+        let raw = b"HEAD /invalid HTTP/1.1\r\n\r\n";
+        for status in [404, 429] {
+            let req = http::read_request(&raw[..], relay.limits.max_blob).unwrap();
+            let Reply(code, body, send_body) = relay.handle(req, ip, 60);
+            let mut wire = Vec::new();
+            http::respond(&mut wire, code, &body, !send_body);
+            let wire = String::from_utf8(wire).unwrap();
+            assert!(wire.starts_with(&format!("HTTP/1.1 {status}")));
+            assert!(wire.ends_with("\r\n\r\n"));
+        }
+    }
+
+    #[test]
+    fn omitted_ttl_respects_the_configured_maximum() {
+        let limits = Limits {
+            max_ttl: 10,
+            ..Limits::default()
+        };
+        let relay = Relay::new(limits, 10);
+        let ip = "192.0.2.1".parse().unwrap();
+        let req = |method: &str, ttl| http::Request {
+            method: method.into(),
+            path: "/b/0123456789abcdef".into(),
+            ttl,
+            body: Vec::new(),
+        };
+        assert_eq!(relay.handle(req("PUT", Some(11)), ip, 100).0, 400);
+        assert_eq!(relay.handle(req("PUT", None), ip, 100).0, 201);
+        assert_eq!(relay.handle(req("HEAD", None), ip, 109).0, 200);
+        assert_eq!(relay.handle(req("HEAD", None), ip, 110).0, 404);
     }
 
     #[test]

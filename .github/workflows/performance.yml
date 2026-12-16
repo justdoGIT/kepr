@@ -26,6 +26,10 @@ on:
 permissions:
   contents: read
 
+env:
+  # .cargo/config.toml wraps rustc with sccache; hosted runners do not install it.
+  RUSTC_WRAPPER: ""
+
 concurrency:
   group: performance-${{ github.ref }}
   cancel-in-progress: true

@@ -4,7 +4,7 @@
 // exec keeps the pid, so the gate's --owner-pid watch ends the gate
 // when the harness exits.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::os::unix::process::CommandExt;
 use std::process::Command;
 
@@ -22,6 +22,21 @@ use launch::{decide_sandbox, harness_sandbox};
 #[path = "cli_agent_run_env.rs"]
 mod env;
 pub use env::keep_safe_env;
+#[path = "cli_agent_run_workspace.rs"]
+mod workspace;
+
+/// The gate port a non-private OMP session must use: the one its `models.yml`
+/// routes to, unless `--port` asked for exactly that.
+fn omp_gate_port(requested: Option<u16>, installed: u16) -> Result<Option<u16>, String> {
+    match requested {
+        Some(requested) if requested != installed => Err(format!(
+            "OMP's models.yml routes to port {installed}; run `kepr agent install omp \
+             --port {requested}` or drop --port"
+        )),
+        Some(_) => Ok(requested),
+        None => Ok(Some(installed)),
+    }
+}
 
 /// The caller's sealed credentials.
 pub fn sealed_creds() -> Result<Vec<kepr_core::protocol::CredInfo>, String> {
@@ -62,38 +77,6 @@ pub fn routes_for(
     Ok(routes)
 }
 
-/// A protected workspace may run an explicitly supplied command even when no
-/// usable model route exists. It receives no gate, credentials, or proxy; the
-/// workspace sandbox remains the only execution surface.
-fn run_workspace_command(
-    private: crate::cli_workspace::launch::PreparedLaunch,
-    adapter: &Adapter,
-    harness: &str,
-) -> ! {
-    crate::cli_ui::warn(
-        "protected workspace command: no provider gate was started; cloud credentials are unavailable",
-    );
-    let (inherited, withheld) = keep_safe_env(std::env::vars());
-    if !withheld.is_empty() {
-        crate::cli_ui::warn(&format!(
-            "not passed to the workspace command (they hold real keys): {}",
-            withheld.join(", ")
-        ));
-    }
-    let mut env = build_env(adapter, 0, &HashMap::new(), inherited.into_iter());
-    env.push(("KEPR_AGENT_HARNESS".into(), harness.into()));
-    if let Err(error) = private.stage(harness, 0, None, &mut env) {
-        eprintln!("kepr: {error}");
-        std::process::exit(125);
-    }
-    if let Err(error) = launch::validate_final_env(&env, 0) {
-        eprintln!("kepr: {error}");
-        std::process::exit(125);
-    }
-    let argv = private.argv.clone();
-    private.run(&argv, env, 0)
-}
-
 pub fn cmd_run(
     harness: &str,
     port: Option<u16>,
@@ -103,9 +86,32 @@ pub fn cmd_run(
     limits: GateLimits,
     session: &crate::cli_gatex::SessionOpts,
 ) -> Response {
-    let adapter = match cli_agent_adapters::lookup(harness) {
-        Ok(a) => a,
-        Err(e) => return Response::fail(e),
+    let display = match crate::cli_agent_sandbox::display::prepare_launch(
+        session.display.as_deref(),
+        mode,
+        isolate_net,
+    ) {
+        Ok(display) => display,
+        Err(error) => return Response::fail(error),
+    };
+    let builtin = cli_agent_adapters::lookup(harness);
+    let profile = if builtin.is_err() {
+        match cli_agent_adapters::HarnessConfig::load(harness) {
+            Ok(profile) => profile,
+            Err(error) => return Response::fail(error),
+        }
+    } else {
+        None
+    };
+    let tables = profile.as_ref().map(|profile| profile.tables());
+    let configured = profile
+        .as_ref()
+        .zip(tables.as_ref())
+        .map(|(profile, tables)| profile.adapter(harness, tables));
+    let adapter = match (configured.as_ref(), builtin) {
+        (Some(adapter), _) => adapter,
+        (None, Ok(adapter)) => adapter,
+        (None, Err(error)) => return Response::fail(error),
     };
     let privacy = match crate::cli_privacy::config::for_launch(mode) {
         Ok(policy) => policy,
@@ -131,10 +137,26 @@ pub fn cmd_run(
         }
         None => None,
     };
+    // Retain only path controls before the harness allowlist drops unrelated
+    // overrides; those caches must still be hidden from the selected harness.
+    let credential_env = if private.is_none() {
+        match crate::cli_sandbox_auth::environment() {
+            Ok(env) => env,
+            Err(error) => return Response::fail(error),
+        }
+    } else {
+        Vec::new()
+    };
     let sandbox = if private.is_some() {
         true
     } else {
-        match harness_sandbox(harness, mode).and_then(|m| decide_sandbox(m, isolate_net)) {
+        if let Err(error) = crate::cli_sandbox_auth::validate_selected(harness, &credential_env) {
+            return Response::fail(error);
+        }
+        match harness_sandbox(harness, mode)
+            .and_then(|m| launch::cache_sandbox(m, &credential_env))
+            .and_then(|m| decide_sandbox(m, isolate_net))
+        {
             Ok(s) => s,
             Err(e) => return Response::fail(e),
         }
@@ -142,7 +164,7 @@ pub fn cmd_run(
     let credentials = match sealed_creds() {
         Ok(credentials) => credentials,
         Err(_error) if private.is_some() && explicit_argv => {
-            run_workspace_command(private.unwrap(), adapter, harness)
+            workspace::run(private.unwrap(), adapter, harness)
         }
         Err(error) => return Response::fail(error),
     };
@@ -195,22 +217,35 @@ pub fn cmd_run(
     let routes = match routes {
         Ok(r) => r,
         Err(_error) if private.is_some() && explicit_argv => {
-            run_workspace_command(private.unwrap(), adapter, harness)
+            workspace::run(private.unwrap(), adapter, harness)
         }
         Err(error) => return Response::fail(error),
     };
     let all_routes = routes.clone();
     let requested_privacy = privacy.as_ref().map(|p| p.preset);
+    // An ordinary OMP session reads a models.yml installed for one fixed
+    // port; a private workspace gets a fresh one and stages its own file.
+    let mut gate_port_request = port.or(adapter.port);
+    if harness == "omp" && private.is_none() {
+        let installed = match crate::cli_agent_omp::installed_port() {
+            Ok(installed) => installed,
+            Err(error) => return Response::fail(error),
+        };
+        gate_port_request = match omp_gate_port(gate_port_request, installed) {
+            Ok(port) => port,
+            Err(error) => return Response::fail(error),
+        };
+    }
     let req = Request::StartGate {
         routes,
-        port: port.or(adapter.port),
+        port: gate_port_request,
         limits,
         tunnel: !isolate_net,
         record: session.record,
         harness: Some(adapter.harness.to_string()), // T7.10
         privacy,
     };
-    let (gate_port, placeholders, ca_pem, db_ports) = match client::send_request(&req) {
+    let (gate_port, placeholders, ca_pem, db_ports, capability) = match client::send_request(&req) {
         Ok(Response::GateStarted {
             port,
             placeholders,
@@ -222,86 +257,38 @@ pub fn cmd_run(
             }
             session.announce(extras.session.as_deref());
             crate::cli_policy::label_session(extras.session.as_deref(), harness); // T9.07
-            (port, placeholders, extras.ca_pem, extras.db_ports)
+            (
+                port,
+                placeholders,
+                extras.ca_pem,
+                extras.db_ports,
+                extras.capability,
+            )
         }
         Ok(Response::Err { error }) if private.is_some() && explicit_argv => {
             let _ = error;
-            run_workspace_command(private.unwrap(), adapter, harness)
+            workspace::run(private.unwrap(), adapter, harness)
         }
         Ok(Response::Err { error }) => return Response::fail(error),
         Ok(_) => return Response::fail("unexpected daemon response"),
         Err(error) => return Response::fail(error),
     };
-    // Egress proxy (P2.1): drop inherited proxy/CA settings and the real
-    // tokens the egress placeholders replace, then add ours.
-    let shadowed = crate::cli_agent_egress::shadowed(&placeholders);
-    let drop_var = |k: &str| {
-        k == "KEPR_GATE_URL"
-            || k == "KEPR_AGENT_HARNESS"
-            || k.starts_with("KEPR_OMP_")
-            || (harness == "omp" && all_routes.iter().any(|r| r.cred == k))
-            || crate::cli_agent_egress::PROXY_VARS.contains(&k)
-            || crate::cli_agent_db::DB_VARS.contains(&k)
-            || shadowed.contains(&k)
-            || crate::cli_aws::session::shadowed(&placeholders, k)
+    let mut env = match env::assemble(env::Inputs {
+        harness,
+        adapter,
+        port: gate_port,
+        placeholders: &placeholders,
+        capability: capability.as_ref(),
+        ca_pem: ca_pem.as_deref(),
+        db_ports: &db_ports,
+        routes: &all_routes,
+        private: private.as_ref(),
+    }) {
+        Ok(env) => env,
+        Err(error) => return Response::fail(error),
     };
-    let (inherited, withheld) = keep_safe_env(std::env::vars().filter(|(k, _)| !drop_var(k)));
-    if !withheld.is_empty() {
-        crate::cli_ui::warn(&format!(
-            "not passed to the agent (they hold real keys): {}; store them with `kepr agent add`",
-            withheld.join(", ")
-        ));
-    }
-    let mut env = build_env(adapter, gate_port, &placeholders, inherited.into_iter());
-    if harness == "omp" && private.is_none() {
-        let Some(home) = std::env::var_os("HOME") else {
-            return Response::fail("HOME is required to locate OMP configuration");
-        };
-        let directory = crate::cli_agent_install::omp_agent_dir(
-            std::path::Path::new(&home),
-            std::env::var_os("PI_CODING_AGENT_DIR"),
-            std::env::var_os("XDG_CONFIG_HOME"),
-        );
-        env.retain(|(name, _)| name != "PI_CODING_AGENT_DIR");
-        env.push((
-            "PI_CODING_AGENT_DIR".into(),
-            directory.to_string_lossy().into_owned(),
-        ));
-    }
-    env.extend(crate::cli_agent_db::env(
-        &all_routes,
-        &placeholders,
-        &db_ports,
-    ));
-    env.extend(crate::cli_gatex::tunnel::env(&db_ports));
-    // Lets harness plugins (plugins/omp, plugins/grok) find the gate.
-    env.push((
-        "KEPR_GATE_URL".into(),
-        format!("http://127.0.0.1:{gate_port}"),
-    ));
-    // T6.11: policy.toml `agent` / `harness` rules match on this.
-    env.push(("KEPR_AGENT_HARNESS".into(), harness.to_string()));
-    if private.is_none() {
-        if let Some(pem) = ca_pem.as_deref() {
-            let kube = crate::cli_agent_kube::entries(&all_routes, &placeholders);
-            match crate::cli_agent_egress::env(gate_port, pem, &placeholders, &kube) {
-                Ok(e) => env.extend(e),
-                Err(e) => return Response::fail(e),
-            }
-        }
-    }
-    let aws_env = crate::cli_aws::session::env(&placeholders, &env); // T2.02
-    env.extend(aws_env);
-    if harness == "omp" {
-        match crate::cli_agent_omp::env(&all_routes, &placeholders) {
-            Ok(vars) => env.extend(vars),
-            Err(e) => return Response::fail(e),
-        }
-    }
-    if let Some(private) = private.as_ref() {
-        if let Err(e) = private.stage(harness, gate_port, ca_pem.as_deref(), &mut env) {
-            return Response::fail(e);
-        }
+    if let Some(display) = display.as_ref() {
+        display.environment(&mut env);
     }
     if let Err(error) = launch::validate_final_env(&env, gate_port) {
         return Response::fail(error);
@@ -324,6 +311,16 @@ pub fn cmd_run(
     if sandbox {
         match crate::cli_agent_sandbox::Plan::new(argv, env, gate_port, isolate_net) {
             Ok(mut plan) => {
+                plan.display = display;
+                match crate::cli_sandbox_auth::hidden_cstrings(
+                    &credential_env,
+                    &crate::cli_agent_sandbox::hide_dirs(),
+                ) {
+                    Ok(files) => plan.hide_files.extend(files),
+                    Err(error) => return Response::fail(error),
+                }
+                plan.hide_files.sort();
+                plan.hide_files.dedup();
                 // Database and tunnel ports are relayed into an isolated netns too.
                 plan.extra_ports = db_ports.values().copied().collect();
                 crate::cli_agent_sandbox::run(plan)
@@ -331,11 +328,10 @@ pub fn cmd_run(
             Err(e) => return Response::fail(e),
         }
     }
-    let err = Command::new(&argv[0])
-        .args(&argv[1..])
-        .env_clear()
-        .envs(env)
-        .exec();
+    let mut command = Command::new(&argv[0]);
+    command.args(&argv[1..]).env_clear().envs(env);
+    launch::private_creation(&mut command);
+    let err = command.exec();
     Response::fail(format!("exec {} failed: {err}", argv[0]))
 }
 

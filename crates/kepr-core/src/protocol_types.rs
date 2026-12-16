@@ -73,6 +73,9 @@ pub struct GateExtras {
     /// The gate session's id (`kepr agent replay` / `kepr agent logs`).
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub session: Option<String>,
+    /// Per-session bearer capability required by the gate proxy.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub capability: Option<crate::generate::ZeroString>,
 }
 
 // ── Credential info (for ListOk) ──────────────────────────────────────────────

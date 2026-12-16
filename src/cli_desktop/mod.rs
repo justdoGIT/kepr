@@ -29,7 +29,8 @@ pub const HELP: &str = "  secret-service run [--replace]       kepr as the deskt
   secret-service takeover [--now] [--no-import]
                                        import the current keyring's items, then make the bus start
                                        kepr for the Secret Service (user files only; `restore` undoes)
-  secret-service status|import [--dry-run] [--overwrite]|log [-n N]|policy [check EXE [OP]]|restore
+  secret-service status|import [--dry-run] [--overwrite]|log [-n N]|policy|restore
+  secret-service policy-check EXE [read|write|search]
                                        policy: ~/.config/kepr/secret-service.toml (per program, per
                                        operation; sandboxed callers); `kepr agent run` hides the bus
                                        (KEPR_SANDBOX_DBUS=allow keeps it)

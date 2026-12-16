@@ -19,7 +19,7 @@ use crate::{cli_agent_detect, cli_agent_install, cli_agent_run, cli_input, cli_u
 #[path = "cli_agent_cmd_launch.rs"]
 mod launch;
 
-const USAGE: &str = "usage: kepr agent add NAME [--for PROVIDER]... [--stdin|--from-clipboard] | run HARNESS [--workspace PATH | --workspace-session SESSION] [--window] [--security-preset private-cloud|local-only] [--compatibility [--no-sandbox]] [--port N] [--max-requests N] [--max-tokens N] [--rate N] [--max-requests-day N] [--max-tokens-day N] [-- ARGV] | install omp|grok|opencode|claude|codex|cursor|copilot | doctor [--port N] [--json] | shim HARNESS [--dir DIR] [--remove] | ls | revoke NAME";
+const USAGE: &str = "usage: kepr agent add NAME [--for PROVIDER]... [--stdin|--from-clipboard] | run HARNESS [--workspace PATH | --workspace-session SESSION] [--window] [--security-preset private-cloud|local-only] [--compatibility [--no-sandbox | --display wayland|x11]] [--port N] [--max-requests N] [--max-tokens N] [--rate N] [--max-requests-day N] [--max-tokens-day N] [-- ARGV] | install omp|grok|opencode|claude|codex|cursor|copilot | doctor [--port N] [--json] | shim HARNESS [--dir DIR] [--remove] | ls | revoke NAME";
 
 #[path = "cli_agent_args.rs"]
 mod args;
@@ -246,6 +246,9 @@ fn open_window(a: &AgentArgs) -> Response {
     }
     if a.isolate_net && a.compatibility {
         command.arg("--isolate-net");
+    }
+    if let Some(backend) = a.session.display.as_deref() {
+        command.args(["--display", backend]);
     }
     if let Some(port) = a.port {
         command.args(["--port", &port.to_string()]);

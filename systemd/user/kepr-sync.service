@@ -1,7 +1,7 @@
 # kepr-sync.service — `kepr sync now`: merge what the paired devices left on
 # the sync remotes, then leave this device's own bundle there.
 #
-# Needs, per user: a remote (kepr sync remote add URL), devices enrolled
+# Needs, per user: a remote (kepr sync remote-add URL), devices enrolled
 # both ways (kepr device add / enroll), and an unlocked store. A run that
 # cannot sync (locked store, remote unreachable) fails and says why in the
 # journal; the next timer run tries again.

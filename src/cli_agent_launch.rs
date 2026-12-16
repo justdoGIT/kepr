@@ -24,7 +24,10 @@ fn inherited_allowed(harness: &str, key: &str) -> bool {
     RUNTIME_VARS.contains(&key)
         || matches!(
             (harness, key),
-            ("codex", "CODEX_HOME") | ("omp", "PI_CODING_AGENT_DIR")
+            ("codex", "CODEX_HOME")
+                | ("omp", "PI_CODING_AGENT_DIR")
+                | ("claude", "CLAUDE_CONFIG_DIR")
+                | ("gemini", "GEMINI_CLI_HOME")
         )
 }
 
@@ -65,7 +68,7 @@ fn unsafe_runtime_control(key: &str) -> bool {
         )
 }
 
-pub(crate) fn reserved_environment_name(key: &str) -> bool {
+pub fn reserved_environment_name(key: &str) -> bool {
     let upper = key.to_ascii_uppercase();
     unsafe_runtime_control(key)
         || RUNTIME_VARS.contains(&upper.as_str())
@@ -79,6 +82,12 @@ pub(crate) fn reserved_environment_name(key: &str) -> bool {
             upper.as_str(),
             "CODEX_HOME"
                 | "PI_CODING_AGENT_DIR"
+                | "CLAUDE_CONFIG_DIR"
+                | "GEMINI_CLI_HOME"
+                | "PI_CONFIG_DIR"
+                | "OMP_PROFILE"
+                | "PI_PROFILE"
+                | "OPENCODE_DB"
                 | "AWS_REGION"
                 | "AWS_DEFAULT_REGION"
                 | "DOCKER_CONFIG"
@@ -93,6 +102,10 @@ pub(crate) fn reserved_environment_name(key: &str) -> bool {
                 | "AWS_PROFILE"
                 | "AWS_DEFAULT_PROFILE"
                 | "AWS_WEB_IDENTITY_TOKEN_FILE"
+                | "DISPLAY"
+                | "WAYLAND_DISPLAY"
+                | "WAYLAND_SOCKET"
+                | "XAUTHORITY"
                 | "AWS_ROLE_ARN"
                 | "SSH_AUTH_SOCK"
                 | "GIT_TERMINAL_PROMPT"
@@ -161,6 +174,7 @@ pub fn build_env(
                 .find(|(_, name)| *name == credential)
                 .and_then(|(provider, _)| placeholders.get(*provider))
                 .cloned(),
+            Value::RoutePlaceholder(provider) => placeholders.get(provider).cloned(),
             Value::BaseUrl(provider, suffix) => placeholders
                 .contains_key(provider)
                 .then(|| format!("http://127.0.0.1:{port}/{provider}{suffix}")),
@@ -182,7 +196,7 @@ pub enum SandboxMode {
     Required,
 }
 
-pub(super) fn after_probe(
+pub fn after_probe(
     mode: SandboxMode,
     isolate_net: bool,
     result: Result<(), String>,
@@ -202,7 +216,7 @@ pub(super) fn after_probe(
     }
 }
 
-pub(super) fn decide_sandbox(mode: SandboxMode, isolate_net: bool) -> Result<bool, String> {
+pub fn decide_sandbox(mode: SandboxMode, isolate_net: bool) -> Result<bool, String> {
     validate_controls(
         mode,
         std::env::var("KEPR_LANDLOCK").ok().as_deref(),
@@ -222,7 +236,7 @@ pub(super) fn decide_sandbox(mode: SandboxMode, isolate_net: bool) -> Result<boo
     )
 }
 
-pub(super) fn validate_controls(
+pub fn validate_controls(
     mode: SandboxMode,
     landlock: Option<&str>,
     dbus: Option<&str>,
@@ -233,7 +247,7 @@ pub(super) fn validate_controls(
     Ok(())
 }
 
-pub(super) fn confirm_privacy(
+pub fn confirm_privacy(
     requested: Option<kepr_core::privacy::Preset>,
     active: Option<kepr_core::privacy::Preset>,
 ) -> Result<(), String> {
@@ -241,6 +255,66 @@ pub(super) fn confirm_privacy(
         return Err("protected launch stopped: daemon/gate did not confirm the requested privacy preset; update both binaries before relaunching".into());
     }
     Ok(())
+}
+
+/// Decide before probing so Auto cannot downgrade while host caches exist.
+pub(super) fn cache_sandbox(
+    mode: SandboxMode,
+    env: &[(String, String)],
+) -> Result<SandboxMode, String> {
+    if crate::cli_sandbox_auth::files(env)?.is_empty() {
+        return Ok(mode);
+    }
+    if mode == SandboxMode::Off {
+        return Err("credential caches require the sandbox; omit --no-sandbox (host account logins are preserved)".into());
+    }
+    crate::cli_ui::warn("host credential caches will be hidden; cached account logins are not brokered into this gated launch (external logins remain unchanged)");
+    Ok(SandboxMode::Required)
+}
+
+/// A protected workspace may run an explicitly supplied command even when no
+/// usable model route exists. It receives no gate, credentials, or proxy; the
+/// workspace sandbox remains the only execution surface.
+#[allow(dead_code)]
+pub(super) fn run_workspace_command(
+    private: crate::cli_workspace::launch::PreparedLaunch,
+    adapter: &Adapter,
+    harness: &str,
+) -> ! {
+    crate::cli_ui::warn(
+        "protected workspace command: no provider gate was started; cloud credentials are unavailable",
+    );
+    let (inherited, withheld) = super::keep_safe_env(std::env::vars());
+    if !withheld.is_empty() {
+        crate::cli_ui::warn(&format!(
+            "not passed to the workspace command (they hold real keys): {}",
+            withheld.join(", ")
+        ));
+    }
+    let mut env = build_env(adapter, 0, &HashMap::new(), inherited.into_iter());
+    env.push(("KEPR_AGENT_HARNESS".into(), harness.into()));
+    if let Err(error) = private.stage(harness, 0, None, None, &mut env) {
+        eprintln!("kepr: {error}");
+        std::process::exit(125);
+    }
+    if let Err(error) = validate_final_env(&env, 0) {
+        eprintln!("kepr: {error}");
+        std::process::exit(125);
+    }
+    let argv = private.argv.clone();
+    private.run(&argv, env, 0)
+}
+
+pub(super) fn private_creation(command: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: umask is async-signal-safe and cannot fail. Apply only at the
+    // harness exec boundary; the invoking shell/user's mask remains untouched.
+    unsafe {
+        command.pre_exec(|| {
+            libc::umask(0o077);
+            Ok(())
+        });
+    }
 }
 
 pub(super) fn harness_sandbox(harness: &str, mode: SandboxMode) -> Result<SandboxMode, String> {

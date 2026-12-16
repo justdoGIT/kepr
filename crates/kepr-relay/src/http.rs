@@ -36,59 +36,115 @@ impl<'a> Deadline<'a> {
     }
 }
 
-impl Read for Deadline<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+impl Deadline<'_> {
+    fn remaining(&self) -> std::io::Result<std::time::Duration> {
         let left = self
             .until
             .saturating_duration_since(std::time::Instant::now());
         if left.is_zero() {
             return Err(std::io::ErrorKind::TimedOut.into());
         }
-        self.stream.set_read_timeout(Some(left))?;
-        (&mut &*self.stream).read(buf)
+        Ok(left)
     }
+}
+
+impl Read for Deadline<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.stream.set_read_timeout(Some(self.remaining()?))?;
+        self.stream.read(buf)
+    }
+}
+
+impl Write for Deadline<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.stream.set_write_timeout(Some(self.remaining()?))?;
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+fn read_head_line<'a>(
+    reader: &mut impl BufRead,
+    line: &'a mut String,
+    remaining: &mut usize,
+) -> Result<&'a str, Refusal> {
+    line.clear();
+    let n = reader
+        .take(*remaining as u64 + 1)
+        .read_line(line)
+        .map_err(|_| (400, "bad request"))?;
+    if n > *remaining {
+        return Err((431, "request header too large"));
+    }
+    *remaining -= n;
+    let line = line
+        .strip_suffix('\n')
+        .ok_or((400, "incomplete request header"))?;
+    Ok(line.strip_suffix('\r').unwrap_or(line))
 }
 
 /// Read one request; `max_body` bounds the body.
 pub fn read_request<R: Read>(stream: R, max_body: usize) -> Result<Request, Refusal> {
-    let mut r = BufReader::new(stream.take((MAX_HEAD + max_body + 1) as u64));
-    let mut head = 0;
+    let mut r = BufReader::new(stream);
+    let mut remaining = MAX_HEAD;
     let mut line = String::new();
-    let mut next = |r: &mut BufReader<_>, line: &mut String| -> Result<(), Refusal> {
-        line.clear();
-        let n = r.read_line(line).map_err(|_| (400, "bad request"))?;
-        head += n;
-        if n == 0 || head > MAX_HEAD {
-            return Err((431, "request header too large"));
+    let mut parts = read_head_line(&mut r, &mut line, &mut remaining)?.split(' ');
+    let (method, path) = match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(m), Some(p), Some("HTTP/1.0" | "HTTP/1.1"), None)
+            if !m.is_empty() && !p.is_empty() =>
+        {
+            (m.to_string(), p.to_string())
         }
-        Ok(())
-    };
-    next(&mut r, &mut line)?;
-    let mut parts = line.split_whitespace();
-    let (method, path) = match (parts.next(), parts.next(), parts.next()) {
-        (Some(m), Some(p), Some(v)) if v.starts_with("HTTP/1.") => (m.to_string(), p.to_string()),
         _ => return Err((400, "bad request")),
     };
-    let (mut len, mut ttl) = (0usize, None);
+    let (mut len, mut ttl) = (None, None);
     loop {
-        next(&mut r, &mut line)?;
-        let l = line.trim_end_matches(['\r', '\n']);
+        let l = read_head_line(&mut r, &mut line, &mut remaining)?;
         if l.is_empty() {
             break;
         }
-        let Some((k, v)) = l.split_once(':') else {
+        let Some((name, value)) = l.split_once(':') else {
             return Err((400, "bad header"));
         };
-        let v = v.trim();
-        match k.trim().to_ascii_lowercase().as_str() {
-            "content-length" => len = v.parse().map_err(|_| (400, "bad content-length"))?,
-            "transfer-encoding" => return Err((411, "send a content-length")),
-            "x-kepr-ttl" => ttl = Some(v.parse().map_err(|_| (400, "bad x-kepr-ttl"))?),
-            _ => {}
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+            || value.bytes().any(|b| b.is_ascii_control() && b != b'\t')
+        {
+            return Err((400, "bad header"));
+        }
+        let value = value.trim_matches([' ', '\t']);
+        if name.eq_ignore_ascii_case("content-length") {
+            if len.is_some() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                return Err((400, "bad content-length"));
+            }
+            len = Some(
+                value
+                    .parse::<usize>()
+                    .map_err(|_| (400, "bad content-length"))?,
+            );
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            return Err((411, "send a content-length"));
+        } else if name.eq_ignore_ascii_case("x-kepr-ttl") {
+            if ttl.is_some() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                return Err((400, "bad x-kepr-ttl"));
+            }
+            ttl = Some(value.parse().map_err(|_| (400, "bad x-kepr-ttl"))?);
         }
     }
+    if method == "PUT" && len.is_none() {
+        return Err((411, "send a content-length"));
+    }
+    let len = len.unwrap_or(0);
     if len > max_body {
         return Err((413, "blob too large"));
+    }
+    if len != 0 && method != "PUT" {
+        return Err((400, "unexpected request body"));
     }
     let mut body = vec![0u8; len];
     r.read_exact(&mut body).map_err(|_| (400, "short body"))?;
@@ -122,17 +178,19 @@ fn reason(status: u16) -> &'static str {
 /// Write a reply and close. `head_only` sends the headers of a body
 /// without the body (HEAD).
 pub fn respond<W: Write>(mut w: W, status: u16, body: &[u8], head_only: bool) {
-    let head = format!(
+    let mut head = format!(
         "HTTP/1.1 {status} {}\r\nContent-Type: application/octet-stream\r\n\
-         Content-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+         Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n",
         reason(status),
-        body.len()
     );
-    let _ = w.write_all(head.as_bytes());
     if !head_only {
-        let _ = w.write_all(body);
+        use std::fmt::Write as _;
+        let _ = write!(head, "Content-Length: {}\r\n", body.len());
     }
-    let _ = w.flush();
+    head.push_str("\r\n");
+    if w.write_all(head.as_bytes()).is_ok() && (head_only || w.write_all(body).is_ok()) {
+        let _ = w.flush();
+    }
 }
 
 #[cfg(test)]
@@ -150,9 +208,40 @@ mod tests {
         assert_eq!(read_request(&big[..], 16).unwrap_err().0, 413);
         let chunked = b"PUT /b/abc HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n";
         assert_eq!(read_request(&chunked[..], 16).unwrap_err().0, 411);
+        let missing = b"PUT /b/abc HTTP/1.1\r\n\r\n";
+        assert_eq!(read_request(&missing[..], 16).unwrap_err().0, 411);
         assert_eq!(read_request(&b"hello\r\n\r\n"[..], 16).unwrap_err().0, 400);
         let huge = format!("GET / HTTP/1.1\r\nX: {}\r\n\r\n", "a".repeat(MAX_HEAD));
         assert_eq!(read_request(huge.as_bytes(), 16).unwrap_err().0, 431);
+    }
+
+    #[test]
+    fn header_cap_applies_before_reading_a_body_or_waiting_for_newline() {
+        use std::io::Cursor;
+
+        let raw = [
+            b"GET / HTTP/1.1\r\nX: ".as_slice(),
+            &vec![b'x'; 4 * MAX_HEAD],
+        ]
+        .concat();
+        let mut stream = Cursor::new(raw);
+        assert_eq!(read_request(&mut stream, usize::MAX).unwrap_err().0, 431);
+        assert!(stream.position() <= (2 * MAX_HEAD) as u64);
+    }
+
+    #[test]
+    fn rejects_ambiguous_framing_and_bodies_on_retrieval() {
+        for raw in [
+            "PUT /b/abc HTTP/1.1\r\nContent-Length: 4\r\ncontent-length: 0\r\n\r\nblob",
+            "PUT /b/abc HTTP/1.1\r\nContent-Length : 4\r\n\r\nblob",
+            "PUT /b/abc HTTP/1.1\r\nContent-Length: 4\r\n\r\nsh",
+            "PUT /b/abc HTTP/1.1\r\nX-Kepr-Ttl: 4\r\nX-Kepr-Ttl: 6\r\n\r\n",
+            "PUT /b/abc HTTP/1.1 trailing\r\n\r\n",
+            "GET /b/abc HTTP/1.1\r\nContent-Length: 4\r\n\r\nblob",
+            "GET /b/abc HTTP/1.1\r\nHost: local\r\n",
+        ] {
+            assert_eq!(read_request(raw.as_bytes(), 16).unwrap_err().0, 400);
+        }
     }
 
     #[test]
@@ -161,6 +250,23 @@ mod tests {
         respond(&mut out, 410, b"", false);
         let s = String::from_utf8(out).unwrap();
         assert!(s.starts_with("HTTP/1.1 410 Gone\r\n") && s.contains("Connection: close"));
+        assert!(s.contains("Cache-Control: no-store\r\n"));
+        assert!(s.contains("X-Content-Type-Options: nosniff\r\n"));
+    }
+
+    #[test]
+    fn expired_response_deadline_prevents_sending() {
+        use std::net::{TcpListener, TcpStream};
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let mut expired = Deadline::new(&server, Duration::ZERO);
+        assert_eq!(
+            expired.write_all(b"response").unwrap_err().kind(),
+            std::io::ErrorKind::TimedOut
+        );
     }
 
     #[test]

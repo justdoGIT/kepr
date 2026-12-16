@@ -24,6 +24,7 @@ pub mod gate_protocol;
 pub mod gate_startup;
 pub mod gate_target;
 pub mod generate;
+pub mod helper_names;
 pub mod keyring;
 pub mod leak;
 pub mod mac;

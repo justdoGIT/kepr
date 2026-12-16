@@ -50,10 +50,10 @@ fn qualification_is_required_before_build_sign_and_publish() {
         );
     }
     for command in [
-        "cargo fmt --all -- --check",
-        "cargo clippy --workspace --all-targets --all-features --locked -- -D warnings",
-        "cargo test --workspace --all-targets --locked",
-        "cargo test --manifest-path crates/kepr-pam/Cargo.toml --locked",
+        "cargo +stable fmt --all -- --check",
+        "cargo +1.88.0 clippy --workspace --all-targets --all-features --locked -- -D warnings",
+        "cargo +1.88.0 test --workspace --all-targets --locked",
+        "cargo +1.88.0 test --manifest-path crates/kepr-pam/Cargo.toml --locked",
         "cargo audit --file Cargo.lock",
         "cargo audit --file crates/kepr-pam/Cargo.lock",
         "cargo deny check",

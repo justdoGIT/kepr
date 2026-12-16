@@ -2,28 +2,38 @@
 use super::*;
 
 #[test]
-fn omp_insert_replace_idempotent() {
-    let fresh = upsert_omp("", Some(7878));
-    assert!(fresh.starts_with("providers:\n  kepr-anthropic:\n"));
-    assert_eq!(upsert_omp(&fresh, Some(7878)), fresh);
-    let user = "providers:\n  mine:\n    baseUrl: https://x\n    apiKey: MINE\n";
-    let added = upsert_omp(user, Some(7878));
-    assert!(added.contains("  mine:\n    baseUrl: https://x"));
-    assert!(added.contains("apiKey: KEPR_PH_ANTHROPIC"));
-    let moved = upsert_omp(&added, Some(9000));
-    assert!(moved.contains("127.0.0.1:9000/anthropic") && !moved.contains(":7878/"));
-    assert!(moved.contains("  mine:"));
-    assert_eq!(moved.matches(OMP_ID).count(), 1);
-}
-
-#[test]
-fn dynamic_omp_install_removes_only_its_old_fixed_port_provider() {
+fn omp_install_requires_a_port_and_is_idempotent() {
+    let dir = std::env::temp_dir().join(format!("kepr-omp-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("models.yml");
     let user = "providers:\n  mine:\n    baseUrl: https://example.test/v1\n    apiKey: MY_KEY\n";
-    let fixed = upsert_omp(user, Some(7878));
-    assert_eq!(upsert_omp(&fixed, None), user);
-    let empty = upsert_omp(&upsert_omp("", Some(7878)), None);
-    assert_eq!(empty, "providers: {}\n");
-    assert_eq!(upsert_omp(&empty, None), empty);
+    std::fs::write(&path, user).unwrap();
+    assert!(
+        install_omp(&path, None).is_err(),
+        "a fixed port is required"
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), user, "no write");
+    assert!(install_omp(&path, Some(7878)).unwrap());
+    let fixed = std::fs::read_to_string(&path).unwrap();
+    assert!(fixed.contains("  mine:\n    baseUrl: https://example.test/v1\n    apiKey: MY_KEY\n"));
+    assert!(fixed.contains(
+        "  anthropic:\n    baseUrl: http://127.0.0.1:7878/anthropic\n    apiKey: KEPR_PH_ANTHROPIC\n"
+    ));
+    assert!(fixed.contains(
+        "  cloudflare-ai-gateway:\n    baseUrl: http://127.0.0.1:7878/cloudflare/compat\n"
+    ));
+    assert!(fixed.contains(
+        "  openai:\n    baseUrl: http://127.0.0.1:7878/openai/v1\n    apiKey: KEPR_PH_OPENAI\n"
+    ));
+    assert!(!install_omp(&path, Some(7878)).unwrap(), "idempotent");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), fixed);
+    assert!(install_omp(&path, Some(9000)).unwrap());
+    let moved = std::fs::read_to_string(&path).unwrap();
+    assert!(moved.contains("127.0.0.1:9000/") && !moved.contains(":7878/"));
+    for (_, id, _) in crate::cli_agent_omp::OMP_PROVIDERS {
+        assert!(moved.contains(&format!("  {id}:")), "{id}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]

@@ -35,7 +35,7 @@ pub const HELP: &str =
                                        one-time link kepr://share/…#key (key only in the #fragment);
                                        --self-destruct deletes KEY once the link is opened or expires
   share check                          ask the relays which of your links were opened
-  share contact add NAME KEY | contact ls | contact rm NAME
+  share contact-add NAME KEY | share contact-ls | share contact-rm NAME
                                        pin a contact's share key; then `share send KEY --to NAME`
   share send KEY --to NAME|PUBKEY [--qr] [--view-window 5m]
                                        --qr: the envelope as QR codes (chunked; receive joins them);
@@ -75,7 +75,13 @@ pub fn share_ext(args: &[String]) -> Option<Response> {
         Some("send") if rest.iter().any(|a| a == "--once") => Some(once::send_once(rest)),
         Some("open") => Some(once::open(rest)),
         Some("check") => Some(once::check()),
-        Some("contact") => Some(contacts::cmd_contact(rest)),
+        Some("contact") => Some(contacts::cmd_contact(
+            rest.first().map(String::as_str),
+            rest.get(1..).unwrap_or_default(),
+        )),
+        Some("contact-add") => Some(contacts::cmd_contact(Some("add"), rest)),
+        Some("contact-ls") => Some(contacts::cmd_contact(Some("ls"), rest)),
+        Some("contact-rm") => Some(contacts::cmd_contact(Some("rm"), rest)),
         Some("report") => Some(contacts::cmd_report()),
         _ => None,
     }

@@ -1,6 +1,11 @@
 #!/bin/sh
 set -e
 
+# Unregister the profile while its PAM module is still installed.
+if [ "$1" = remove ] && command -v pam-auth-update >/dev/null 2>&1; then
+    pam-auth-update --package --remove kepr
+fi
+
 if [ -d /run/systemd/system ] && [ "$1" = "remove" ]; then
     systemctl --system stop kepr.service >/dev/null || true
     systemctl --system disable kepr.service >/dev/null || true

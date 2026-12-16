@@ -3,23 +3,11 @@ name: Security
 on:
   push:
     branches: [main]
-  # Pull requests run these checks only when they can change the result: the
-  # dependency manifests, the deny policy, the docs lockfile or this workflow.
-  # Pushes to main and the weekly schedule scan everything, so a new advisory
-  # is still caught within a week.
+  # Run on every pull request: branch protection requires the `cargo audit`
+  # and `cargo deny` checks, so a path filter would leave PRs touching other
+  # files (SDKs, docs, workflows) permanently blocked by missing contexts.
   pull_request:
     branches: [main]
-    paths:
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "crates/*/Cargo.toml"
-      - "crates/*/Cargo.lock"
-      - "crates/*/fuzz/Cargo.toml"
-      - "crates/*/fuzz/Cargo.lock"
-      - "deny.toml"
-      - "docs/package.json"
-      - "docs/package-lock.json"
-      - ".github/workflows/security.yml"
   schedule:
     # Monday 06:00 UTC weekly scan
     - cron: "0 6 * * 1"
@@ -30,6 +18,8 @@ permissions:
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+  # .cargo/config.toml wraps rustc with sccache; hosted runners do not install it.
+  RUSTC_WRAPPER: ""
 
 concurrency:
   group: security-${{ github.ref }}
@@ -122,7 +112,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "20"
           cache: npm
@@ -190,7 +180,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+      - uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           format: spdx-json
           output-file: kepr.spdx.json

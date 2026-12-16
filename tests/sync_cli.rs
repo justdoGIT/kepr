@@ -127,11 +127,20 @@ fn two_devices_sync_through_a_directory() {
     enroll(&b, &a);
     let remote = tempfile::tempdir().unwrap();
     let url = format!("dir:{}", remote.path().display());
+    let short_added = ok(&a, &["--json", "sync", "remote-add", &url]);
+    let legacy_added = ok(&b, &["--json", "sync", "remote", "add", &url]);
+    assert_eq!(short_added, legacy_added);
     for d in [&a, &b] {
-        ok(d, &["sync", "remote", "add", &url]);
-        assert!(ok(d, &["sync", "remote", "ls"]).contains(&url));
+        let short = ok(d, &["--json", "sync", "remote-ls"]);
+        let legacy = ok(d, &["--json", "sync", "remote", "ls"]);
+        let response: serde_json::Value = serde_json::from_str(&short).unwrap();
+        assert_eq!(short, legacy);
+        assert_eq!(response["kind"], "sync_remotes");
+        assert_eq!(response["remotes"], serde_json::json!([&url]));
     }
-    assert!(!kepr(&a, &["sync", "remote", "add", &url]).status.success());
+    assert!(!kepr(&a, &["--json", "sync", "remote", "add", &url])
+        .status
+        .success());
 
     ok(&a, &["set", "SYNC_ONE", "--value", "sync-one-plaintext"]);
     ok(&b, &["set", "SYNC_TWO", "--value", "sync-two-plaintext"]);
@@ -175,7 +184,11 @@ fn two_devices_sync_through_a_directory() {
     assert!(ignored.contains("unknown device"), "{out}");
     assert_eq!(get(&a, "SYNC_EVIL"), None);
 
-    ok(&a, &["sync", "remote", "rm", &url]);
+    let short_removed = ok(&a, &["--json", "sync", "remote-rm", &url]);
+    let legacy_removed = ok(&b, &["--json", "sync", "remote", "rm", &url]);
+    assert_eq!(short_removed, legacy_removed);
+    let removed: serde_json::Value = serde_json::from_str(&short_removed).unwrap();
+    assert_eq!(removed["remotes"], serde_json::json!([]));
     assert!(!kepr(&a, &["sync", "now"]).status.success());
 }
 
@@ -184,7 +197,14 @@ fn a_folder_shared_with_a_pinned_contact() {
     let (a, b) = (start(), start());
     let key_a = ok(&a, &["share", "key"]).trim().to_string();
     let key_b = ok(&b, &["share", "key"]).trim().to_string();
-    ok(&a, &["share", "contact", "add", "bob", &key_b]);
+    let added = ok(&a, &["--json", "share", "contact-add", "bob", &key_b]);
+    let short = ok(&a, &["--json", "share", "contact-ls"]);
+    for action in ["ls", "list"] {
+        assert_eq!(short, ok(&a, &["--json", "share", "contact", action]));
+    }
+    let contacts: serde_json::Value = serde_json::from_str(&short).unwrap();
+    assert_eq!(contacts["kind"], "share_contacts");
+    assert_eq!(contacts["contacts"][0]["name"], "bob");
     ok(&a, &["set", "TEAM_TOKEN", "--value", "team-value"]);
     ok(&a, &["set", "SOLO_TOKEN", "--value", "solo-value"]);
     ok(&a, &["mv", "TEAM_TOKEN", "team"]);
@@ -200,7 +220,10 @@ fn a_folder_shared_with_a_pinned_contact() {
         String::from_utf8_lossy(&o.stderr).contains("pinned"),
         "{o:?}"
     );
-    ok(&b, &["share", "contact", "add", "alice", &key_a]);
+    let legacy_added = ok(&b, &["--json", "share", "contact", "add", "alice", &key_a]);
+    assert_eq!(added, legacy_added);
+    let added: serde_json::Value = serde_json::from_str(&added).unwrap();
+    assert_eq!(added["kind"], "sharing_done");
     assert!(ok(&b, &["import", f]).contains("create"));
     assert_eq!(get(&b, "TEAM_TOKEN"), None);
     ok(&b, &["folder", "import", f, "--yes"]);
@@ -213,6 +236,14 @@ fn a_folder_shared_with_a_pinned_contact() {
         (Some("alice"), Some(1)),
         "{again}"
     );
+    let short = ok(&a, &["--json", "share", "contact-rm", "bob"]);
+    let legacy = ok(&b, &["--json", "share", "contact", "remove", "alice"]);
+    assert_eq!(short, legacy);
+    for d in [&a, &b] {
+        let listed = ok(d, &["--json", "share", "contact-ls"]);
+        let listed: serde_json::Value = serde_json::from_str(&listed).unwrap();
+        assert_eq!(listed["contacts"], serde_json::json!([]));
+    }
 }
 
 #[test]
