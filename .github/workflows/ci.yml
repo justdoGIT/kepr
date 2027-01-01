@@ -152,7 +152,7 @@ jobs:
           echo "$DEVSETUP_RUST_BIN" >> "$GITHUB_PATH"
           echo "CARGO_HOME=$RUNNER_TOOL_CACHE/cargo-$DEVSETUP_RUST_TOOLCHAIN" >> "$GITHUB_ENV"
 
-      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+      - uses: Swatinem/rust-cache@40880b8e0c0c94957362ab1608d2c2b424e2f026 # v2
         if: needs.changes.outputs.rust == 'true'
 
       - name: cargo fmt --check
@@ -200,7 +200,7 @@ jobs:
           echo "$DEVSETUP_RUST_BIN" >> "$GITHUB_PATH"
           echo "CARGO_HOME=$RUNNER_TOOL_CACHE/cargo-$DEVSETUP_RUST_TOOLCHAIN" >> "$GITHUB_ENV"
 
-      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+      - uses: Swatinem/rust-cache@40880b8e0c0c94957362ab1608d2c2b424e2f026 # v2
 
       - name: Go and CMake
         run: go version && cmake --version
